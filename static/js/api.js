@@ -17,10 +17,13 @@ export async function fetchFacets() {
   return res.json();
 }
 
-export async function fetchSearch({ query, tool, machineId, onlyPr, remotePr }) {
+export async function fetchSearch({ query, tools, tool, machineId, onlyPr, remotePr }) {
+  const toolParam = Array.isArray(tools)
+    ? tools.filter(Boolean).join(",")
+    : String(tool || "");
   const params = new URLSearchParams({
     q: query,
-    tool,
+    tool: toolParam,
     machine_id: machineId,
     only_pr: onlyPr ? "1" : "0",
     remote_pr: remotePr ? "1" : "0",
@@ -50,6 +53,12 @@ export function updateMachineName(machineName) {
 
 export function saveThemePreference(themeId) {
   return postApi("/api/preferences", { theme: themeId });
+}
+
+export function saveDisabledIndexTools(disabledIndexTools) {
+  return postApi("/api/preferences", {
+    disabled_index_tools: Array.isArray(disabledIndexTools) ? disabledIndexTools : [],
+  });
 }
 
 const pendingNativeLauncher = new Map();

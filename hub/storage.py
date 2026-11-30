@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from . import config as _config_mod
 from .collectors import FileParseCache, collect_all_local_sessions
@@ -20,7 +20,9 @@ from .config import (
     HubPaths,
     ensure_dirs,
     get_machine_info,
+    get_preferences,
     is_icloud_enabled,
+    normalize_disabled_index_tools,
 )
 from .git_pr_resolver import (
     parse_pr_query,
@@ -231,6 +233,8 @@ class SessionHubStore:
         ] = {}
 
         self._last_local_scan_ms = 0
+        self._last_sync_at_ms = 0
+        self._last_sync_elapsed_ms = 0
 
         self._write_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         _configure_sqlite_conn(self._write_conn, readonly=False)
@@ -285,6 +289,11 @@ class SessionHubStore:
         if self._has_explicit_paths:
             return get_machine_info(machine_file=self.paths.machine_file)
         return get_machine_info()
+
+    def _get_preferences(self) -> dict[str, Any]:
+        if self._has_explicit_paths:
+            return get_preferences(preferences_file=self.paths.preferences_file)
+        return get_preferences()
 
     def _read_conn(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
         return self._read_pool.connection()
@@ -525,7 +534,11 @@ class SessionHubStore:
         )
 
     def get_sync_health(self) -> dict[str, Any]:
-        return self._mirror.get_health()
+        return {
+            **self._mirror.get_health(),
+            "last_sync_at": self._last_sync_at_ms,
+            "last_sync_elapsed_ms": self._last_sync_elapsed_ms,
+        }
 
     def sync_now(
         self,
@@ -543,6 +556,9 @@ class SessionHubStore:
             minfo = self._get_machine_info()
             mid = minfo["machine_id"]
             mname = minfo["machine_name"]
+            disabled_tools = normalize_disabled_index_tools(
+                self._get_preferences().get("disabled_index_tools")
+            )
 
             dirty_shards: set[str] = set()
             now_ms = int(t0 * 1000)
@@ -554,9 +570,14 @@ class SessionHubStore:
                 with self._read_conn() as read_conn:
                     initial_cache = FileParseCache.load_entries(read_conn)
                 parse_cache = FileParseCache(initial_entries=initial_cache)
-                local_sessions = collect_all_local_sessions(
-                    mid, mname, cache=parse_cache
-                )
+                if disabled_tools:
+                    local_sessions = collect_all_local_sessions(
+                        mid, mname, cache=parse_cache, disabled_tools=disabled_tools
+                    )
+                else:
+                    local_sessions = collect_all_local_sessions(
+                        mid, mname, cache=parse_cache
+                    )
                 if parse_cache.dirty_rows:
                     with self._db_write_lock:
                         parse_cache.flush_to_conn(self._write_conn)
@@ -583,7 +604,12 @@ class SessionHubStore:
                 dirty_shards=dirty_shards,
             )
 
-            elapsed_ms = int((time.time() - t0) * 1000)
+            done_time = time.time()
+            elapsed_ms = int((done_time - t0) * 1000)
+            done_ms = int(done_time * 1000)
+            self._last_sync_at_ms = done_ms
+            self._last_sync_elapsed_ms = elapsed_ms
+
             with self._read_conn() as read_conn:
                 total = read_conn.execute(
                     "SELECT count(*) FROM sessions"
@@ -592,8 +618,10 @@ class SessionHubStore:
             return {
                 "ok": True,
                 "elapsed_ms": elapsed_ms,
+                "last_sync_at": done_ms,
                 "reloaded_shards": reloaded,
                 "total_sessions": total,
+                "disabled_index_tools": disabled_tools,
                 "sync_root": self._mirror.active_sync_root(),
                 "icloud_status": health["icloud_status"],
                 "icloud_access": health["icloud_access"],
@@ -622,7 +650,7 @@ class SessionHubStore:
     def search(
         self,
         query: str = "",
-        tool: str = "",
+        tool: str | Iterable[str] = "",
         machine_id: str = "",
         only_with_pr: bool = False,
         resolve_remote_pr: bool = False,

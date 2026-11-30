@@ -1408,14 +1408,17 @@ print("SWIFT_UPGRADE_LOGIC_OK")
             rel_srv.shutdown()
             rel_srv.server_close()
 
-        # 4. Verify updateControl appears strictly BEFORE openThemeModalBtn in index.html
+        # 4. Verify updateControl appears strictly BEFORE topbar actions in index.html
         html_text = (
             Path(__file__).resolve().parent.parent / "static" / "index.html"
         ).read_text(encoding="utf-8")
         update_pos = html_text.find('id="updateControl"')
-        theme_pos = html_text.find('id="openThemeModalBtn"')
+        link_pos = html_text.find('id="openLinkModalBtn"')
+        settings_pos = html_text.find('id="openSettingsModalBtn"')
         self.assertGreater(update_pos, 0)
-        self.assertGreater(theme_pos, update_pos)
+        self.assertGreater(link_pos, update_pos)
+        self.assertGreater(settings_pos, link_pos)
+        self.assertNotIn('id="openThemeModalBtn"', html_text)
         self.assertIn('id="updateModal"', html_text)
 
     def test_antigravity_collector_fts_title_fallback(self) -> None:

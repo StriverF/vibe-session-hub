@@ -54,6 +54,7 @@ def collect_all_local_sessions(
     conn: sqlite3.Connection | None = None,
     cache: FileParseCache | None = None,
     collectors: Iterable[CollectorEntry] | None = None,
+    disabled_tools: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     own_cache = cache is None
     if cache is None:
@@ -62,9 +63,15 @@ def collect_all_local_sessions(
         else:
             cache = FileParseCache(initial_entries={})
 
+    disabled_set = {
+        str(t).strip() for t in (disabled_tools or ()) if str(t).strip()
+    }
     sessions: list[dict[str, Any]] = []
     active_collectors = COLLECTOR_REGISTRY if collectors is None else collectors
     for entry in active_collectors:
+        if entry.name in disabled_set:
+            logger.debug("Skipping disabled collector '%s'", entry.name)
+            continue
         try:
             collected = entry.collect(machine_id, machine_name, cache)
             if collected:

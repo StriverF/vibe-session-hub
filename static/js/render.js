@@ -54,13 +54,23 @@ export function renderFilterPills() {
   ].join("");
   els.machineFilters.innerHTML = mHtml;
 
+  const selectedTools = new Set(Array.isArray(state.tools) ? state.tools : []);
+  const allToolsActive = selectedTools.size === 0;
   const tHtml = [
-    `<button class="filter-pill ${state.tool === "" ? "active" : ""}" data-tool="">全部工具</button>`,
+    `<button class="filter-pill ${allToolsActive ? "active" : ""}" data-tool="" aria-pressed="${allToolsActive ? "true" : "false"}" title="显示全部工具（清空工具多选）">全部工具</button>`,
     ...tools.map((t) => {
-      const active = state.tool === t.tool ? "active" : "";
-      return `<button class="filter-pill ${active}" data-tool="${escapeHtml(t.tool)}">
+      const isSelected = selectedTools.has(t.tool);
+      const active = isSelected ? "active" : "";
+      const checkHtml = isSelected
+        ? `<svg class="filter-pill-check" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.4 6.2L4.9 8.7L9.6 3.5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+        : "";
+      const tip = isSelected
+        ? `支持多选：点击取消筛选 ${t.label}`
+        : `支持多选：点击加入筛选 ${t.label}`;
+      return `<button class="filter-pill filter-pill-tool ${active}" data-tool="${escapeHtml(t.tool)}" aria-pressed="${isSelected ? "true" : "false"}" title="${escapeHtml(tip)}">
         ${renderToolLogo(t.tool, "tool-logo-xs")}
         <span>${escapeHtml(t.label)} (${t.count})</span>
+        ${checkHtml}
       </button>`;
     }),
   ].join("");
@@ -97,7 +107,7 @@ export function renderPrBanner(onFetchRemotePr) {
 
 export function renderList() {
   if (!state.items.length) {
-    els.resultsList.innerHTML = `<div class="empty-list">没有找到匹配的会话。试试搜其他关键词、分支名，或点击右上角「同步索引」。</div>`;
+    els.resultsList.innerHTML = `<div class="empty-list">没有找到匹配的会话。试试搜其他关键词、分支名，或在右上角「设置」中点击「立即同步索引」。</div>`;
     return;
   }
 

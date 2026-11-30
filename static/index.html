@@ -41,12 +41,15 @@
       <div class="topbar-actions">
         <span id="syncMeta" class="sync-meta">正在读取索引…</span>
         <div id="updateControl" class="update-control" data-no-drag aria-live="polite"></div>
-        <button id="openThemeModalBtn" class="btn btn-ghost" title="切换配色主题">
-          <span class="theme-swatch-dot" aria-hidden="true"></span>
-          <span>配色主题</span>
-        </button>
         <button id="openLinkModalBtn" class="btn btn-ghost">+ 关联 PR / 网页会话</button>
-        <button id="syncNowBtn" class="btn btn-secondary">同步索引</button>
+        <button id="openSettingsModalBtn" class="btn btn-secondary settings-trigger-btn" title="设置（索引同步、工具管理与配色主题）">
+          <svg class="settings-trigger-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 12.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2Z" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M16.1 10c0-.4-.04-.79-.11-1.17l1.56-1.2a.45.45 0 0 0 .11-.58l-1.48-2.56a.45.45 0 0 0-.55-.2l-1.84.74a5.9 5.9 0 0 0-2.02-1.17l-.28-1.96a.45.45 0 0 0-.45-.38H8.06a.45.45 0 0 0-.45.38l-.28 1.96a5.9 5.9 0 0 0-2.02 1.17l-1.84-.74a.45.45 0 0 0-.55.2L1.44 7.05a.45.45 0 0 0 .11.58l1.56 1.2a6.2 6.2 0 0 0 0 2.34l-1.56 1.2a.45.45 0 0 0-.11.58l1.48 2.56c.11.2.35.28.55.2l1.84-.74c.6.48 1.28.88 2.02 1.17l.28 1.96c.04.22.23.38.45.38h2.98c.22 0 .41-.16.45-.38l.28-1.96c.74-.29 1.42-.69 2.02-1.17l1.84.74c.2.08.44 0 .55-.2l1.48-2.56a.45.45 0 0 0-.11-.58l-1.56-1.2c.07-.38.11-.77.11-1.17Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <span>设置</span>
+          <span id="settingsSyncIndicator" class="settings-sync-spinner hidden" aria-hidden="true"></span>
+        </button>
       </div>
     </header>
 
@@ -112,23 +115,110 @@
     </div>
   </div>
 
-  <!-- 配色主题选择面板 -->
-  <div id="appearanceModal" class="modal-backdrop hidden">
-    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="appearanceModalTitle">
-      <div class="modal-header">
+  <!-- 设置与索引管理、配色主题面板 -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="modal-header settings-modal-header">
         <div>
-          <h2 id="appearanceModalTitle">配色主题</h2>
-          <p class="modal-subtitle">实时预览切换 9 款界面配色方案（默认星环极光暗黑配色）</p>
+          <h2 id="settingsModalTitle">设置</h2>
+          <p class="modal-subtitle">管理本地索引同步、Agent 工具采集范围与界面配色主题</p>
         </div>
-        <button id="closeAppearanceBtn" class="icon-close" aria-label="关闭">✕</button>
+        <button id="closeSettingsModalBtn" class="icon-close" aria-label="关闭">✕</button>
       </div>
 
-      <div class="appearance-section">
-        <div id="themeGrid" class="theme-grid"></div>
+      <div id="settingsTabs" class="settings-tabs" role="tablist" aria-label="设置分类">
+        <button
+          type="button"
+          id="settingsTabIndex"
+          class="settings-tab active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="settingsPanelIndex"
+          data-settings-tab="index"
+        >
+          <svg class="settings-tab-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <ellipse cx="9" cy="4.75" rx="5.25" ry="2.1" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M3.75 4.75V9c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1V4.75" stroke="currentColor" stroke-width="1.45"/>
+            <path d="M3.75 9v4.25c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1V9" stroke="currentColor" stroke-width="1.45"/>
+          </svg>
+          <span>索引与同步</span>
+          <span id="settingsIndexTabDot" class="settings-tab-dot hidden" aria-hidden="true"></span>
+        </button>
+        <button
+          type="button"
+          id="settingsTabTheme"
+          class="settings-tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="settingsPanelTheme"
+          data-settings-tab="theme"
+        >
+          <span class="theme-swatch-dot" aria-hidden="true"></span>
+          <span>配色主题</span>
+        </button>
       </div>
 
-      <div class="modal-footer">
-        <button type="button" id="doneAppearanceBtn" class="btn btn-primary">完成</button>
+      <div id="settingsPanelIndex" class="settings-panel" role="tabpanel" aria-labelledby="settingsTabIndex">
+        <div class="settings-sync-card">
+          <div class="settings-sync-left">
+            <div id="settingsSyncVisual" class="settings-sync-visual" aria-hidden="true">
+              <svg class="settings-sync-art" viewBox="0 0 28 28" fill="none">
+                <ellipse cx="14" cy="7.5" rx="7.5" ry="3" stroke="currentColor" stroke-width="1.7"/>
+                <path d="M6.5 7.5v5.2c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3V7.5" stroke="currentColor" stroke-width="1.7"/>
+                <path d="M6.5 12.7v5.3c0 1.52 2.83 2.78 6.5 2.97" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                <path class="settings-sync-orbit" d="M22.2 18.8a4.2 4.2 0 1 1-1.3-3.05M22.4 14.3v2.55h-2.55" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="settings-sync-body">
+              <div class="settings-sync-title-row">
+                <span class="settings-sync-title">索引同步</span>
+                <span id="settingsAutoSyncBadge" class="settings-cadence-badge">每 90 秒自动同步</span>
+              </div>
+              <p id="settingsSyncSummary" class="settings-sync-meta">正在读取索引状态…</p>
+              <p id="settingsIcloudStatus" class="settings-sync-submeta"></p>
+            </div>
+          </div>
+          <button type="button" id="syncNowBtn" class="btn btn-primary settings-sync-btn">
+            <svg class="sync-btn-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16.25 10a6.25 6.25 0 0 1-10.67 4.42L4.25 13.1m-.5-3.1a6.25 6.25 0 0 1 10.67-4.42l1.33 1.32M15.75 3.75v3.15H12.6M4.25 16.25V13.1H7.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="syncNowBtnLabel">立即同步索引</span>
+          </button>
+        </div>
+
+        <div id="settingsPendingNotice" class="settings-pending-notice hidden">
+          <span>索引范围已更新并保存。可点击上方「同步并应用」立即刷新，或在关闭设置时自动同步。</span>
+        </div>
+
+        <div class="settings-index-section">
+          <div class="settings-section-head">
+            <div class="settings-section-title-group">
+              <span class="appearance-heading">管理索引</span>
+              <span id="settingsEnabledCount" class="settings-enabled-count">已启用 0 / 0</span>
+            </div>
+            <button type="button" id="enableAllIndexToolsBtn" class="update-link-btn hidden">全部开启</button>
+          </div>
+          <p class="settings-index-desc">取消勾选暂不使用的 Agent 工具后，自动与手动同步都将跳过其本地扫描以减少性能消耗；仅作用于当前设备，重新勾选可随时恢复。</p>
+          <div id="indexToolsGrid" class="index-tools-grid"></div>
+        </div>
+      </div>
+
+      <div id="settingsPanelTheme" class="settings-panel hidden" role="tabpanel" aria-labelledby="settingsTabTheme">
+        <div class="settings-section-head">
+          <div class="settings-section-title-group">
+            <span class="appearance-heading">外观配色</span>
+            <span id="settingsCurrentThemeName" class="settings-enabled-count">星环极光 · 默认</span>
+          </div>
+        </div>
+        <p class="settings-index-desc">实时预览切换 9 款精选界面配色方案（默认星环极光暗黑配色）。</p>
+        <div class="appearance-section">
+          <div id="themeGrid" class="theme-grid"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer settings-modal-footer">
+        <span id="settingsFooterNote" class="settings-footer-note">仅影响本机本地采集，跨设备与手动关联会话不受影响</span>
+        <button type="button" id="doneSettingsModalBtn" class="btn btn-primary">完成</button>
       </div>
     </div>
   </div>
