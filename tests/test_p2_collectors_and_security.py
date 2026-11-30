@@ -949,6 +949,12 @@ class TestP2PathValidationAndCustomPort(unittest.TestCase):
         self.assertIn("--require-changelog", release_wf)
         self.assertIn("--require-chinese", release_wf)
         self.assertIn("VIBE_HUB_REQUIRE_CHANGELOG", release_wf)
+        self.assertIn("steps.tag_checkout.outputs.strict_changelog == 'true'", release_wf)
+        self.assertIn('${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}', release_wf)
+        self.assertLess(
+            release_wf.index("Checkout existing tag and resolve changelog validation mode"),
+            release_wf.index("Validate Chinese release notes in CHANGELOG.md"),
+        )
         self.assertLess(
             release_wf.index("Validate Chinese release notes in CHANGELOG.md"),
             release_wf.index("Create and push tag for manual workflow_dispatch"),
