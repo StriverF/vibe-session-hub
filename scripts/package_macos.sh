@@ -225,12 +225,17 @@ cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 printf '%s\n' "$VERSION" > "$APP_BUNDLE/Contents/Resources/app/VERSION"
 if [ -f "$PROJECT_DIR/scripts/extract_release_notes.py" ] && [ -f "$PROJECT_DIR/CHANGELOG.md" ]; then
+  RELEASE_NOTES_FLAGS=()
+  if [ "${VIBE_HUB_REQUIRE_CHANGELOG:-0}" = "1" ]; then
+    RELEASE_NOTES_FLAGS+=(--require-changelog --require-chinese)
+  fi
   /usr/bin/python3 "$PROJECT_DIR/scripts/extract_release_notes.py" \
     --version "$VERSION" \
     --tag "v${VERSION}" \
     --changelog "$PROJECT_DIR/CHANGELOG.md" \
     --repo-root "$PROJECT_DIR" \
-    --bundle-changelog "$APP_BUNDLE/Contents/Resources/app/CHANGELOG.md"
+    --bundle-changelog "$APP_BUNDLE/Contents/Resources/app/CHANGELOG.md" \
+    ${RELEASE_NOTES_FLAGS[@]+"${RELEASE_NOTES_FLAGS[@]}"}
 elif [ -f "$PROJECT_DIR/CHANGELOG.md" ]; then
   cp "$PROJECT_DIR/CHANGELOG.md" "$APP_BUNDLE/Contents/Resources/app/CHANGELOG.md"
 fi

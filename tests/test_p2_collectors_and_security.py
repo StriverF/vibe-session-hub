@@ -731,14 +731,163 @@ class TestP2PathValidationAndCustomPort(unittest.TestCase):
             self.assertIn("Updater Notes", parsed_bundled[0]["items"][0])
             self.assertEqual(parsed_bundled[0]["sections"][0]["title"], "修复")
 
-        # Repo CHANGELOG.md must include current VERSION and categorized v1.0.0..v1.0.6 entries
+            # Strict validation flags reject missing changelog, English-only notes, and raw commit prefixes
+            import contextlib
+            import io
+
+            def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    code = mod.main(argv)
+                return code, out_buf.getvalue(), err_buf.getvalue()
+
+            empty_unreleased_cl = Path(tmp) / "CHANGELOG_EMPTY_UNRELEASED.md"
+            empty_unreleased_cl.write_text(
+                "# 更新日志\n\n## [Unreleased]\n\n## [1.0.8] - 2026-11-30\n\n### 新增\n- **多选筛选**：支持同时筛选多个工具。\n",
+                encoding="utf-8",
+            )
+            rc_missing, _out, err_missing = _run_cli(
+                [
+                    "--version",
+                    "1.0.9",
+                    "--tag",
+                    "v1.0.9",
+                    "--changelog",
+                    str(empty_unreleased_cl),
+                    "--repo-root",
+                    str(tmp),
+                    "--require-changelog",
+                    "--check-only",
+                ]
+            )
+            self.assertEqual(rc_missing, 1)
+            self.assertIn("未找到 v1.0.9 对应的更新说明", err_missing)
+
+            rc_en, _out, err_en = _run_cli(
+                [
+                    "--version",
+                    "1.0.6",
+                    "--tag",
+                    "v1.0.6",
+                    "--changelog",
+                    str(unreleased_cl),
+                    "--repo-root",
+                    str(tmp),
+                    "--require-changelog",
+                    "--require-chinese",
+                    "--check-only",
+                ]
+            )
+            self.assertEqual(rc_en, 1)
+            self.assertIn("缺少中文描述", err_en)
+
+            commit_style_cl = Path(tmp) / "CHANGELOG_COMMIT_STYLE.md"
+            commit_style_cl.write_text(
+                "# 更新日志\n\n## [Unreleased]\n\n### 修复\n- fix(ui): 修复设置弹窗按钮抖动\n",
+                encoding="utf-8",
+            )
+            rc_commit, _out, err_commit = _run_cli(
+                [
+                    "--version",
+                    "1.0.9",
+                    "--tag",
+                    "v1.0.9",
+                    "--changelog",
+                    str(commit_style_cl),
+                    "--repo-root",
+                    str(tmp),
+                    "--require-changelog",
+                    "--require-chinese",
+                    "--check-only",
+                ]
+            )
+            self.assertEqual(rc_commit, 1)
+            self.assertIn("原始 Git 提交前缀", err_commit)
+
+            rc_ok, out_ok, err_ok = _run_cli(
+                [
+                    "--version",
+                    "1.0.8",
+                    "--tag",
+                    "v1.0.8",
+                    "--changelog",
+                    str(empty_unreleased_cl),
+                    "--repo-root",
+                    str(tmp),
+                    "--require-changelog",
+                    "--require-chinese",
+                    "--check-only",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("Release notes OK: v1.0.8", out_ok)
+            self.assertEqual(err_ok, "")
+
+            # Stale Unreleased detection: editing an older section must NOT promote unchanged Unreleased
+            git_tmp = Path(tmp) / "git-repo"
+            git_tmp.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=str(git_tmp), check=True, env=git_env)
+            git_cl = git_tmp / "CHANGELOG.md"
+            git_cl.write_text(
+                "# 更新日志\n\n"
+                "## [Unreleased]\n\n"
+                "### 优化\n"
+                "- **旧版未归档条目**：已在 v1.0.7 发布。\n\n"
+                "## [1.0.6] - 2026-11-25\n\n"
+                "### 新增\n"
+                "- **基础功能**：初始功能说明。\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=str(git_tmp), check=True, env=git_env)
+            subprocess.run(["git", "commit", "-q", "-m", "v1.0.7 base"], cwd=str(git_tmp), check=True, env=git_env)
+            subprocess.run(["git", "tag", "v1.0.7"], cwd=str(git_tmp), check=True, env=git_env)
+
+            # Edit only the old 1.0.6 section without updating Unreleased
+            git_cl.write_text(
+                git_cl.read_text(encoding="utf-8").replace("初始功能说明", "初始功能说明（补充）"),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "CHANGELOG.md"], cwd=str(git_tmp), check=True, env=git_env)
+            subprocess.run(["git", "commit", "-q", "-m", "docs: tweak old entry"], cwd=str(git_tmp), check=True, env=git_env)
+            _stale_body, stale_source = mod.resolve_release_body(
+                version="1.0.8",
+                tag="v1.0.8",
+                changelog_path=git_cl,
+                repo_root=git_tmp,
+            )
+            self.assertEqual(stale_source, "git")
+            rc_stale, _out, err_stale = _run_cli(
+                [
+                    "--version",
+                    "1.0.8",
+                    "--tag",
+                    "v1.0.8",
+                    "--changelog",
+                    str(git_cl),
+                    "--repo-root",
+                    str(git_tmp),
+                    "--require-changelog",
+                    "--require-chinese",
+                    "--check-only",
+                ]
+            )
+            self.assertEqual(rc_stale, 1)
+            self.assertIn("source='git'", err_stale)
+
+        # Repo CHANGELOG.md must include current VERSION, v1.0.0..v1.0.8, and pass Chinese user-facing validation
         repo_root = Path(__file__).resolve().parent.parent
         repo_ver = (repo_root / "VERSION").read_text(encoding="utf-8").strip().lstrip("vV")
-        repo_entries = updater_mod.parse_changelog_text(
-            (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
-        )
+        repo_cl_text = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+        repo_entries = updater_mod.parse_changelog_text(repo_cl_text)
         repo_versions = [e["version"] for e in repo_entries]
-        for expected_ver in ("1.0.6", "1.0.5", "1.0.4", "1.0.3", "1.0.2", "1.0.1", "1.0.0"):
+        for expected_ver in ("1.0.8", "1.0.7", "1.0.6", "1.0.5", "1.0.4", "1.0.3", "1.0.2", "1.0.1", "1.0.0"):
             self.assertIn(expected_ver, repo_versions)
         self.assertIn(repo_ver, repo_versions)
         valid_titles = {"新增", "优化", "修复", "安全", "移除", "更新内容"}
@@ -748,6 +897,27 @@ class TestP2PathValidationAndCustomPort(unittest.TestCase):
             for sec in entry["sections"]:
                 self.assertIn(sec["title"], valid_titles)
                 self.assertTrue(sec["items"])
+            ver_section = mod.extract_changelog_section(repo_cl_text, entry["version"])
+            ver_errors = mod.validate_release_body(
+                ver_section,
+                "version",
+                version=entry["version"],
+                tag=f"v{entry['version']}",
+                require_changelog=True,
+                require_chinese=True,
+            )
+            self.assertEqual(ver_errors, [], f"v{entry['version']} changelog validation failed: {ver_errors}")
+        repo_unreleased = mod.extract_unreleased_section(repo_cl_text)
+        if mod._has_meaningful_notes(repo_unreleased):
+            unreleased_errors = mod.validate_release_body(
+                repo_unreleased,
+                "unreleased",
+                version="99.0.0",
+                tag="Unreleased",
+                require_changelog=True,
+                require_chinese=True,
+            )
+            self.assertEqual(unreleased_errors, [], f"Unreleased changelog validation failed: {unreleased_errors}")
 
     def test_macos_entitlements_and_packaging_signing_hardening(self) -> None:
         import plistlib
@@ -771,6 +941,24 @@ class TestP2PathValidationAndCustomPort(unittest.TestCase):
         self.assertIn("AppUpdater.swift", pkg_script)
         self.assertIn("CHANGELOG.md", pkg_script)
         self.assertIn("--bundle-changelog", pkg_script)
+        self.assertIn("VIBE_HUB_REQUIRE_CHANGELOG", pkg_script)
+        # macOS system /bin/bash 3.2 treats "${ARR[@]}" as unbound under `set -u` when empty
+        self.assertIn('${RELEASE_NOTES_FLAGS[@]+"${RELEASE_NOTES_FLAGS[@]}"}', pkg_script)
+
+        release_wf = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("--require-changelog", release_wf)
+        self.assertIn("--require-chinese", release_wf)
+        self.assertIn("VIBE_HUB_REQUIRE_CHANGELOG", release_wf)
+        self.assertIn("steps.tag_checkout.outputs.strict_changelog == 'true'", release_wf)
+        self.assertIn('${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}', release_wf)
+        self.assertLess(
+            release_wf.index("Checkout existing tag and resolve changelog validation mode"),
+            release_wf.index("Validate Chinese release notes in CHANGELOG.md"),
+        )
+        self.assertLess(
+            release_wf.index("Validate Chinese release notes in CHANGELOG.md"),
+            release_wf.index("Create and push tag for manual workflow_dispatch"),
+        )
 
     def test_server_health_metadata_cache_headers_and_graceful_shutdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
