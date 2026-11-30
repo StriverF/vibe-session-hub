@@ -43,6 +43,8 @@ logger = logging.getLogger("vibe_session_hub.server")
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent.resolve()
 STATIC_DIR = (BACKEND_ROOT / "static").resolve()
+BACKGROUND_SYNC_INTERVAL_SEC = 90
+APP_BRIDGE_ICLOUD_INTERVAL_SEC = 60
 
 
 def is_path_within(candidate: Path, base_dir: Path) -> bool:
@@ -115,7 +117,7 @@ def _render_jump_html(
     status_text = (
         "已找到已验证的索引会话，点击下方按钮在桌面端打开"
         if verified_uid
-        else "未在当前设备索引中找到该会话（请先点同步索引）"
+        else "未在当前设备索引中找到该会话（请先在右上角「设置」中点击「同步索引」）"
     )
     open_btn_html = (
         f'<button id="confirmOpenBtn" class="btn" data-uid="{html.escape(verified_uid)}">在桌面客户端中打开会话</button>'
@@ -302,13 +304,31 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return get_preferences(preferences_file=store.paths.preferences_file)
         return get_preferences()
 
-    def _update_preferences(self, theme: str | None) -> dict[str, Any]:
+    def _update_preferences(
+        self,
+        theme: str | None = None,
+        disabled_index_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
         store = self._get_store()
         if getattr(store, "_has_explicit_paths", False):
             return update_preferences(
-                theme=theme, preferences_file=store.paths.preferences_file
+                theme=theme,
+                disabled_index_tools=disabled_index_tools,
+                preferences_file=store.paths.preferences_file,
             )
-        return update_preferences(theme=theme)
+        return update_preferences(
+            theme=theme, disabled_index_tools=disabled_index_tools
+        )
+
+    @staticmethod
+    def _build_sync_config(health: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "auto_sync_enabled": True,
+            "interval_sec": BACKGROUND_SYNC_INTERVAL_SEC,
+            "icloud_bridge_interval_sec": APP_BRIDGE_ICLOUD_INTERVAL_SEC,
+            "last_sync_at": int(health.get("last_sync_at") or 0),
+            "last_sync_elapsed_ms": int(health.get("last_sync_elapsed_ms") or 0),
+        }
 
     def _get_server_info(self) -> dict[str, Any]:
         addr = getattr(self.server, "server_address", (DEFAULT_HOST, DEFAULT_PORT))
@@ -479,6 +499,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             facets["preferences"] = self._get_preferences()
             facets["tool_catalog"] = export_client_tool_catalog()
             facets["server"] = self._get_server_info()
+            facets["sync_config"] = self._build_sync_config(facets)
             self._send_json(facets)
             return
 
@@ -505,13 +526,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/search":
             q = (qs.get("q") or [""])[0]
-            tool = (qs.get("tool") or [""])[0]
+            tool_params = qs.get("tool") or []
             machine_id = (qs.get("machine_id") or [""])[0]
             only_pr = (qs.get("only_pr") or ["0"])[0] == "1"
             remote_pr = (qs.get("remote_pr") or ["0"])[0] == "1"
             res = store.search(
                 query=q,
-                tool=tool,
+                tool=tool_params,
                 machine_id=machine_id,
                 only_with_pr=only_pr,
                 resolve_remote_pr=remote_pr,
@@ -550,7 +571,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             body = _render_jump_html(
                 verified_uid="",
                 title=f"{tool} · {sid}" if tool else "未找到会话",
-                subtitle="若刚从另一台电脑创建该会话，请返回主页点击「同步索引」后再试。",
+                subtitle="若刚从另一台电脑创建该会话，请返回主页在右上角「设置」中点击「同步索引」后再试。",
                 deep_link=dl,
             )
 
@@ -655,7 +676,22 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/preferences":
             theme = str(body.get("theme") or "").strip() or None
-            prefs = self._update_preferences(theme=theme)
+            disabled_index_tools = (
+                body.get("disabled_index_tools")
+                if "disabled_index_tools" in body
+                else None
+            )
+            if disabled_index_tools is not None and not isinstance(
+                disabled_index_tools, list
+            ):
+                self._send_json(
+                    {"ok": False, "error": "disabled_index_tools must be a list"},
+                    status=400,
+                )
+                return
+            prefs = self._update_preferences(
+                theme=theme, disabled_index_tools=disabled_index_tools
+            )
             self._send_json({"ok": True, "preferences": prefs})
             return
 
@@ -690,7 +726,9 @@ def create_http_server(
     return HubHTTPServer((host, port), HubRequestHandler, store=store, updater=updater)
 
 
-def _background_sync_loop(store: SessionHubStore, interval_sec: int = 90) -> None:
+def _background_sync_loop(
+    store: SessionHubStore, interval_sec: int = BACKGROUND_SYNC_INTERVAL_SEC
+) -> None:
     while True:
         try:
             store.sync_now(force_local=True)
@@ -752,7 +790,11 @@ def main(argv: list[str] | None = None) -> None:
         preferences_file=store.paths.preferences_file,
     )
     HubRequestHandler.store = store
-    bg = threading.Thread(target=_background_sync_loop, args=(store, 90), daemon=True)
+    bg = threading.Thread(
+        target=_background_sync_loop,
+        args=(store, BACKGROUND_SYNC_INTERVAL_SEC),
+        daemon=True,
+    )
     bg.start()
 
     server = create_http_server(store, host=DEFAULT_HOST, port=listen_port)

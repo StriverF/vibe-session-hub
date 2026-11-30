@@ -10,10 +10,12 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .tool_registry import INDEXABLE_TOOL_IDS, VALID_INDEXABLE_TOOL_IDS
 
 logger = logging.getLogger("vibe_session_hub.config")
 
@@ -106,7 +108,20 @@ VALID_THEMES = {
 }
 DEFAULT_PREFERENCES = {
     "theme": "prism-aurora",
+    "disabled_index_tools": [],
 }
+
+
+def normalize_disabled_index_tools(raw: Any) -> list[str]:
+    """Validate and deduplicate disabled local collector IDs in canonical registry order."""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    seen = {
+        item.strip()
+        for item in raw
+        if isinstance(item, str) and item.strip() in VALID_INDEXABLE_TOOL_IDS
+    }
+    return [tool_id for tool_id in INDEXABLE_TOOL_IDS if tool_id in seen]
 
 VALID_MACHINE_TYPES = frozenset(
     {
@@ -654,7 +669,10 @@ def get_preferences(preferences_file: Path | None = None) -> dict[str, Any]:
     target_file = preferences_file or PREFERENCES_FILE
     if preferences_file is None:
         ensure_dirs(local_only=True)
-    prefs: dict[str, Any] = dict(DEFAULT_PREFERENCES)
+    prefs: dict[str, Any] = {
+        "theme": DEFAULT_PREFERENCES["theme"],
+        "disabled_index_tools": [],
+    }
     if target_file.exists():
         try:
             raw = json.loads(target_file.read_text(encoding="utf-8"))
@@ -665,23 +683,36 @@ def get_preferences(preferences_file: Path | None = None) -> dict[str, Any]:
                     parsed_port = parse_port(raw.get("port"), default=0)
                     if parsed_port:
                         prefs["port"] = parsed_port
+                if "disabled_index_tools" in raw:
+                    prefs["disabled_index_tools"] = normalize_disabled_index_tools(
+                        raw.get("disabled_index_tools")
+                    )
         except Exception as exc:
             logger.debug("Ignoring unreadable preferences file %s: %s", target_file, exc)
     return prefs
 
 
+_PREFERENCES_LOCK = threading.Lock()
+
+
 def update_preferences(
     theme: str | None = None,
     port: int | None = None,
+    disabled_index_tools: Iterable[str] | None = None,
     preferences_file: Path | None = None,
 ) -> dict[str, Any]:
     target_file = preferences_file or PREFERENCES_FILE
-    prefs = get_preferences(preferences_file=target_file)
-    if theme and theme in VALID_THEMES:
-        prefs["theme"] = theme
-    if port is not None:
-        parsed_port = parse_port(port, default=0)
-        if parsed_port:
-            prefs["port"] = parsed_port
-    _write_json_atomic(target_file, prefs)
-    return prefs
+    with _PREFERENCES_LOCK:
+        prefs = get_preferences(preferences_file=target_file)
+        if theme and theme in VALID_THEMES:
+            prefs["theme"] = theme
+        if port is not None:
+            parsed_port = parse_port(port, default=0)
+            if parsed_port:
+                prefs["port"] = parsed_port
+        if disabled_index_tools is not None:
+            prefs["disabled_index_tools"] = normalize_disabled_index_tools(
+                list(disabled_index_tools)
+            )
+        _write_json_atomic(target_file, prefs)
+        return prefs

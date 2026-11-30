@@ -31,6 +31,12 @@ export function applyThemeLocally(themeId) {
 }
 
 export function renderAppearanceOptions() {
+  if (els.settingsCurrentThemeName) {
+    const activeTheme = THEME_OPTIONS.find((t) => t.id === state.theme);
+    if (activeTheme) {
+      els.settingsCurrentThemeName.textContent = activeTheme.name;
+    }
+  }
   if (!els.themeGrid) return;
   els.themeGrid.innerHTML = THEME_OPTIONS.map((t) => {
     const sel = state.theme === t.id ? "selected" : "";
@@ -55,13 +61,4 @@ export async function selectTheme(themeId) {
   const found = THEME_OPTIONS.find((t) => t.id === themeId);
   await saveThemePreference(themeId);
   if (found) showToast(`已切换为「${found.name}」主题`);
-}
-
-export function openAppearanceModal() {
-  renderAppearanceOptions();
-  els.appearanceModal.classList.remove("hidden");
-}
-
-export function closeAppearanceModal() {
-  els.appearanceModal.classList.add("hidden");
 }

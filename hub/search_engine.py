@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from .config import normalize_machine_type
 from .git_pr_resolver import (
@@ -66,6 +66,27 @@ def normalize_search_term(term: str) -> str:
     if term.startswith("#") and len(term) > 1 and term[1:].isdigit():
         return term[1:]
     return term
+
+
+def normalize_tool_filters(tool: str | Iterable[str] | None) -> list[str]:
+    """Normalize a single tool id, comma-separated string, or iterable into unique tool ids."""
+    if not tool:
+        return []
+    raw_items: list[str]
+    if isinstance(tool, str):
+        raw_items = [tool]
+    else:
+        raw_items = [str(item) for item in tool if item is not None]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+    return result
 
 
 def extract_snippet(text: str, terms: list[str], radius: int = 90) -> str:
@@ -212,6 +233,14 @@ class SearchEngine:
                 "SELECT count(*) FROM sessions WHERE pr_numbers != ''"
             ).fetchone()[0]
             total = conn.execute("SELECT count(*) FROM sessions").fetchone()[0]
+            local_tools_rows = conn.execute(
+                "SELECT tool, count(*) AS cnt FROM sessions WHERE machine_id = ? GROUP BY tool",
+                (local_mid,),
+            ).fetchall()
+        local_tool_counts = {
+            str(r["tool"]): int(r["cnt"]) for r in local_tools_rows
+        }
+        local_total = sum(local_tool_counts.values())
         machine_facets: list[dict[str, Any]] = []
         for r in machines:
             is_local = r["machine_id"] == local_mid
@@ -241,8 +270,12 @@ class SearchEngine:
             "icloud_status": health["icloud_status"],
             "icloud_access": health["icloud_access"],
             "sync_owner": health["sync_owner"],
+            "last_sync_at": health.get("last_sync_at", 0),
+            "last_sync_elapsed_ms": health.get("last_sync_elapsed_ms", 0),
             "total": total,
+            "local_total": local_total,
             "with_pr_count": pr_count,
+            "local_tool_counts": local_tool_counts,
             "tools": [
                 {"tool": r["tool"], "label": r["tool_label"], "count": r["cnt"]}
                 for r in tools
@@ -665,7 +698,7 @@ class SearchEngine:
     def search(
         self,
         query: str = "",
-        tool: str = "",
+        tool: str | Iterable[str] = "",
         machine_id: str = "",
         only_with_pr: bool = False,
         resolve_remote_pr: bool = False,
@@ -678,9 +711,14 @@ class SearchEngine:
 
         where_clauses: list[str] = []
         base_params: list[Any] = []
-        if tool:
+        selected_tools = normalize_tool_filters(tool)
+        if len(selected_tools) == 1:
             where_clauses.append("s.tool = ?")
-            base_params.append(tool)
+            base_params.append(selected_tools[0])
+        elif len(selected_tools) > 1:
+            placeholders = ", ".join("?" for _ in selected_tools)
+            where_clauses.append(f"s.tool IN ({placeholders})")
+            base_params.extend(selected_tools)
         if machine_id:
             where_clauses.append("s.machine_id = ?")
             base_params.append(machine_id)

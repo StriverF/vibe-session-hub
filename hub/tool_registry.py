@@ -14,6 +14,7 @@ class ToolSpec:
     bundle_id: str = ""
     deep_link_scheme: str = ""
     allow_remote_open: bool = False
+    local_collector: bool = False
     manual_link_option: bool = False
     manual_link_label: str = ""
     manual_link_order: int = 100
@@ -25,6 +26,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         label="Claude Magpie",
         icon="/icons/tools/claude-magpie.png",
         deep_link_scheme="claude",
+        local_collector=True,
     ),
     ToolSpec(
         tool_id="claude-desktop",
@@ -32,6 +34,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         icon="/icons/tools/claude-desktop.png",
         bundle_id="com.anthropic.claudefordesktop",
         deep_link_scheme="claude",
+        local_collector=True,
     ),
     ToolSpec(
         tool_id="codex",
@@ -39,6 +42,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         icon="/icons/tools/codex.png",
         bundle_id="com.openai.codex",
         deep_link_scheme="codex",
+        local_collector=True,
     ),
     ToolSpec(
         tool_id="cursor",
@@ -46,6 +50,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         icon="/icons/tools/cursor.png",
         bundle_id="com.todesktop.230313mzl4w4u92",
         deep_link_scheme="cursor",
+        local_collector=True,
         manual_link_option=True,
         manual_link_label="Cursor",
         manual_link_order=40,
@@ -57,6 +62,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         bundle_id="com.google.GeminiMacOS",
         deep_link_scheme="googlegemini",
         allow_remote_open=True,
+        local_collector=True,
         manual_link_option=True,
         manual_link_label="Gemini 桌面端",
         manual_link_order=50,
@@ -68,6 +74,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         bundle_id="com.anysphere.sand",
         deep_link_scheme="grokbot",
         allow_remote_open=True,
+        local_collector=True,
     ),
     ToolSpec(
         tool_id="antigravity",
@@ -75,6 +82,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         icon="/icons/tools/antigravity.png",
         bundle_id="com.google.antigravity",
         deep_link_scheme="antigravity",
+        local_collector=True,
     ),
     ToolSpec(
         tool_id="gemini-web",
@@ -116,6 +124,14 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {spec.tool_id: spec for spec in TOOL_SPECS}
 
+INDEXABLE_TOOL_SPECS: tuple[ToolSpec, ...] = tuple(
+    spec for spec in TOOL_SPECS if spec.local_collector
+)
+INDEXABLE_TOOL_IDS: tuple[str, ...] = tuple(
+    spec.tool_id for spec in INDEXABLE_TOOL_SPECS
+)
+VALID_INDEXABLE_TOOL_IDS: frozenset[str] = frozenset(INDEXABLE_TOOL_IDS)
+
 # Extra vendor scheme aliases accepted alongside registered primary deep-link schemes.
 _EXTRA_DEEP_LINK_SCHEMES: frozenset[str] = frozenset({"comgooglegemini"})
 
@@ -148,9 +164,18 @@ def export_client_tool_catalog() -> dict[str, Any]:
                 "label": spec.label,
                 "icon": spec.icon,
                 "allow_remote_open": spec.allow_remote_open,
+                "local_collector": spec.local_collector,
             }
             for spec in TOOL_SPECS
         },
+        "indexable_tools": [
+            {
+                "tool": spec.tool_id,
+                "label": spec.label,
+                "icon": spec.icon,
+            }
+            for spec in INDEXABLE_TOOL_SPECS
+        ],
         "manual_link_options": [
             {
                 "value": spec.tool_id,

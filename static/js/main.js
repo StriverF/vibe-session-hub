@@ -4,7 +4,6 @@ import {
   fetchFacets,
   fetchSearch,
   openSession,
-  syncNow,
   updateMachineName,
 } from "./api.js";
 import {
@@ -14,11 +13,15 @@ import {
   renderManualLinkToolOptions,
   renderPrBanner,
 } from "./render.js";
+import {
+  bindSettingsEvents,
+  closeSettingsModal,
+  renderSettingsModal,
+  syncPersistedDisabledToolsFromServer,
+} from "./settings.js";
 import { els, state, updateToolCatalog } from "./state.js";
 import {
   applyThemeLocally,
-  closeAppearanceModal,
-  openAppearanceModal,
   renderAppearanceOptions,
   selectTheme,
   syncNativeWindowAppearance,
@@ -49,6 +52,19 @@ async function loadFacets() {
   if (data.preferences?.theme) {
     applyThemeLocally(data.preferences.theme);
   }
+  if (Array.isArray(data.preferences?.disabled_index_tools)) {
+    syncPersistedDisabledToolsFromServer(data.preferences.disabled_index_tools);
+  }
+  if (data.sync_config && typeof data.sync_config === "object") {
+    state.syncConfig = {
+      ...(state.syncConfig || {}),
+      ...data.sync_config,
+    };
+  }
+  if (Array.isArray(data.tools) && Array.isArray(state.tools) && state.tools.length) {
+    const availableTools = new Set(data.tools.map((t) => t.tool));
+    state.tools = state.tools.filter((toolId) => availableTools.has(toolId));
+  }
   const curMachine = data.current_machine || {};
   els.currentMachineName.textContent = `${curMachine.machine_name} (本机)`;
   if (els.currentMachineIcon) {
@@ -73,6 +89,7 @@ async function loadFacets() {
   }
   els.prTotalCount.textContent = data.with_pr_count;
   renderFilterPills();
+  renderSettingsModal();
 }
 
 function renderSelectedDetail() {
@@ -85,7 +102,7 @@ function renderSelectedDetail() {
 async function runSearch(remotePr = false) {
   const data = await fetchSearch({
     query: state.query,
-    tool: state.tool,
+    tools: state.tools,
     machineId: state.machineId,
     onlyPr: state.onlyPr,
     remotePr,
@@ -143,18 +160,14 @@ function closeLinkModal() {
 
 function bindEvents() {
   bindUpdaterEvents();
-  els.openThemeModalBtn.addEventListener("click", openAppearanceModal);
-  els.closeAppearanceBtn.addEventListener("click", closeAppearanceModal);
-  els.doneAppearanceBtn.addEventListener("click", closeAppearanceModal);
-  els.appearanceModal.addEventListener("click", (e) => {
-    if (e.target === els.appearanceModal) closeAppearanceModal();
-  });
 
-  els.themeGrid.addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-theme-id]");
-    if (!btn) return;
-    selectTheme(btn.dataset.themeId);
-  });
+  if (els.themeGrid) {
+    els.themeGrid.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-theme-id]");
+      if (!btn) return;
+      selectTheme(btn.dataset.themeId);
+    });
+  }
 
   els.searchInput.addEventListener("input", () => {
     state.query = els.searchInput.value;
@@ -187,7 +200,15 @@ function bindEvents() {
   els.toolFilters.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-tool]");
     if (!btn) return;
-    state.tool = btn.dataset.tool;
+    const clickedTool = btn.dataset.tool || "";
+    if (!clickedTool) {
+      if (!state.tools.length) return;
+      state.tools = [];
+    } else if (state.tools.includes(clickedTool)) {
+      state.tools = state.tools.filter((id) => id !== clickedTool);
+    } else {
+      state.tools = [...state.tools, clickedTool];
+    }
     renderFilterPills();
     runSearch(false);
   });
@@ -207,18 +228,14 @@ function bindEvents() {
     triggerPrimaryForSelected();
   });
 
-  els.syncNowBtn.addEventListener("click", async () => {
-    els.syncNowBtn.disabled = true;
-    els.syncNowBtn.textContent = "同步中…";
-    try {
-      const info = await syncNow({});
+  bindSettingsEvents({
+    onAfterSync: async () => {
       await loadFacets();
       await runSearch(false);
-      showToast(`同步完成：共索引 ${info.total_sessions} 条会话 (${info.elapsed_ms}ms)`);
-    } finally {
-      els.syncNowBtn.disabled = false;
-      els.syncNowBtn.textContent = "同步索引";
-    }
+    },
+    onRefreshFacets: async () => {
+      await loadFacets();
+    },
   });
 
   els.machineBadgeBtn.addEventListener("click", async () => {
@@ -267,12 +284,12 @@ function bindEvents() {
       els.searchInput.select();
       return;
     }
-    if (els.updateModal && !els.updateModal.classList.contains("hidden")) {
-      if (e.key === "Escape") closeUpdateModal();
+    if (els.settingsModal && !els.settingsModal.classList.contains("hidden")) {
+      if (e.key === "Escape") closeSettingsModal();
       return;
     }
-    if (!els.appearanceModal.classList.contains("hidden")) {
-      if (e.key === "Escape") closeAppearanceModal();
+    if (els.updateModal && !els.updateModal.classList.contains("hidden")) {
+      if (e.key === "Escape") closeUpdateModal();
       return;
     }
     if (!els.linkModal.classList.contains("hidden")) {
