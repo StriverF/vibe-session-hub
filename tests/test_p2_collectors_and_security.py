@@ -942,6 +942,8 @@ class TestP2PathValidationAndCustomPort(unittest.TestCase):
         self.assertIn("CHANGELOG.md", pkg_script)
         self.assertIn("--bundle-changelog", pkg_script)
         self.assertIn("VIBE_HUB_REQUIRE_CHANGELOG", pkg_script)
+        # macOS system /bin/bash 3.2 treats "${ARR[@]}" as unbound under `set -u` when empty
+        self.assertIn('${RELEASE_NOTES_FLAGS[@]+"${RELEASE_NOTES_FLAGS[@]}"}', pkg_script)
 
         release_wf = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("--require-changelog", release_wf)

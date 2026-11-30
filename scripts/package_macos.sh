@@ -235,7 +235,7 @@ if [ -f "$PROJECT_DIR/scripts/extract_release_notes.py" ] && [ -f "$PROJECT_DIR/
     --changelog "$PROJECT_DIR/CHANGELOG.md" \
     --repo-root "$PROJECT_DIR" \
     --bundle-changelog "$APP_BUNDLE/Contents/Resources/app/CHANGELOG.md" \
-    "${RELEASE_NOTES_FLAGS[@]}"
+    ${RELEASE_NOTES_FLAGS[@]+"${RELEASE_NOTES_FLAGS[@]}"}
 elif [ -f "$PROJECT_DIR/CHANGELOG.md" ]; then
   cp "$PROJECT_DIR/CHANGELOG.md" "$APP_BUNDLE/Contents/Resources/app/CHANGELOG.md"
 fi
