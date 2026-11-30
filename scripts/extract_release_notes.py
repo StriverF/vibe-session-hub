@@ -12,6 +12,15 @@ from pathlib import Path
 
 SECTION_RE = re.compile(r"^##\s+\[?v?([^\s\]\n]+)\]?(.*)$", re.MULTILINE)
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+CJK_RE = re.compile(r"[一-鿿]")
+BULLET_RE = re.compile(r"^[-*•]\s+(.+)$")
+CONVENTIONAL_COMMIT_RE = re.compile(
+    r"^(?:feat|fix|docs|chore|refactor|perf|test|ci|build|style)(?:\([^)]+\))?:\s+",
+    re.IGNORECASE,
+)
+INSTALL_SECTION_RE = re.compile(
+    r"^###\s+(?:下载与安装|校验和|Download|Install|Checksum)", re.IGNORECASE
+)
 
 
 def _parse_semver(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]] | None:
@@ -221,6 +230,103 @@ def collect_git_commit_highlights(tag: str, repo_root: Path) -> str:
         return ""
 
 
+def _unreleased_changed_since_tag(
+    prev_tag: str,
+    tag: str,
+    current_unreleased: str,
+    changelog_path: Path,
+    repo_root: Path,
+) -> bool | None:
+    if not prev_tag:
+        return None
+    try:
+        rel_changelog = changelog_path.resolve().relative_to(repo_root.resolve())
+    except ValueError:
+        return None
+
+    try:
+        prev_text = subprocess.check_output(
+            ["git", "show", f"{prev_tag}:{rel_changelog.as_posix()}"],
+            cwd=str(repo_root),
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return _changelog_modified_since_tag(prev_tag, tag, changelog_path, repo_root)
+
+    if extract_changelog_section(prev_text, prev_tag):
+        return True
+    prev_unreleased = extract_unreleased_section(prev_text)
+    return prev_unreleased.strip() != current_unreleased.strip()
+
+
+def extract_body_bullet_items(body: str) -> list[str]:
+    """Extract bullet list items from a markdown release body (skipping code fences and install footer)."""
+    items: list[str] = []
+    in_code_fence = False
+    for raw_line in str(body or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence or not line or line.startswith(">"):
+            continue
+        if line.startswith("### ") and INSTALL_SECTION_RE.match(line):
+            break
+        if line.startswith("#"):
+            continue
+        match = BULLET_RE.match(line)
+        if match:
+            cleaned = match.group(1).strip()
+            if cleaned:
+                items.append(cleaned)
+    return items
+
+
+def validate_release_body(
+    body: str,
+    source: str,
+    *,
+    version: str,
+    tag: str,
+    require_changelog: bool = False,
+    require_chinese: bool = False,
+) -> list[str]:
+    """Validate resolved release notes against changelog and Chinese user-facing guidelines."""
+    errors: list[str] = []
+    clean_ver = version.lstrip("vV").strip()
+    display_tag = tag.strip() or (f"v{clean_ver}" if clean_ver else "")
+
+    if require_changelog and source not in {"version", "unreleased"}:
+        errors.append(
+            f"CHANGELOG.md 中未找到 {display_tag} 对应的更新说明（当前仅能回退到 source='{source}'）。"
+            f"请先在 CHANGELOG.md 的 \"## [Unreleased]\" 或 \"## [{clean_ver}] - YYYY-MM-DD\" 下"
+            "按 ### 新增 / ### 优化 / ### 修复 编写通俗易懂的中文分点更新说明，再重新触发发版。"
+        )
+        return errors
+
+    bullets = extract_body_bullet_items(body)
+    if (require_changelog or require_chinese) and not bullets:
+        errors.append(
+            f"CHANGELOG.md 中 {display_tag} 的更新说明缺少分点条目（请使用 \"- **简短中文标题**：说明\" 列表格式）。"
+        )
+        return errors
+
+    if require_chinese:
+        for idx, item in enumerate(bullets, 1):
+            preview = item if len(item) <= 80 else item[:77] + "..."
+            if CONVENTIONAL_COMMIT_RE.match(item):
+                errors.append(
+                    f"{display_tag} 第 {idx} 条包含原始 Git 提交前缀（\"{preview}\"），请改写为面向用户的通俗中文说明。"
+                )
+            elif not CJK_RE.search(item):
+                errors.append(
+                    f"{display_tag} 第 {idx} 条缺少中文描述（\"{preview}\"），请使用通俗易懂的中文编写版本更新说明。"
+                )
+
+    return errors
+
+
 def resolve_release_body(
     version: str,
     tag: str,
@@ -247,8 +353,10 @@ def resolve_release_body(
                 prev_tag = _find_previous_tag(tag, root)
                 can_promote = True
                 if prev_tag and latest_in_cl and compare_semver(prev_tag, latest_in_cl) > 0:
-                    modified = _changelog_modified_since_tag(prev_tag, tag, changelog_path, root)
-                    if modified is False:
+                    changed = _unreleased_changed_since_tag(
+                        prev_tag, tag, unreleased, changelog_path, root
+                    )
+                    if changed is False:
                         can_promote = False
                 if can_promote:
                     return unreleased, "unreleased"
@@ -383,6 +491,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dmg-name", default="")
     parser.add_argument("--sha256-file", default="")
     parser.add_argument("--signed-notarized", action="store_true")
+    parser.add_argument(
+        "--require-changelog",
+        action="store_true",
+        help="Fail unless notes come from CHANGELOG.md (version heading or updated Unreleased)",
+    )
+    parser.add_argument(
+        "--require-chinese",
+        action="store_true",
+        help="Fail unless every bullet item contains plain Chinese wording without raw commit prefixes",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Validate resolved release notes and exit without generating release markdown",
+    )
     parser.add_argument("--output", default="", help="Write markdown to file instead of stdout")
     args = parser.parse_args(argv)
 
@@ -391,14 +514,36 @@ def main(argv: list[str] | None = None) -> int:
     changelog_path = Path(args.changelog)
     repo_root = Path(args.repo_root).resolve() if args.repo_root else changelog_path.resolve().parent
 
-    if args.bundle_changelog:
-        changelog_text = changelog_path.read_text(encoding="utf-8") if changelog_path.is_file() else ""
-        body, source = resolve_release_body(
+    body, source = resolve_release_body(
+        version=clean_ver,
+        tag=tag,
+        changelog_path=changelog_path,
+        repo_root=repo_root,
+    )
+
+    if args.require_changelog or args.require_chinese:
+        errors = validate_release_body(
+            body,
+            source,
             version=clean_ver,
             tag=tag,
-            changelog_path=changelog_path,
-            repo_root=repo_root,
+            require_changelog=args.require_changelog,
+            require_chinese=args.require_chinese,
         )
+        if errors:
+            for err in errors:
+                sys.stderr.write(f"Error: {err}\n")
+            return 1
+
+    if args.check_only and not args.bundle_changelog and not args.dmg_name and not args.output:
+        item_count = len(extract_body_bullet_items(body))
+        sys.stdout.write(
+            f"Release notes OK: {tag} (source={source}, {item_count} items)\n"
+        )
+        return 0
+
+    if args.bundle_changelog:
+        changelog_text = changelog_path.read_text(encoding="utf-8") if changelog_path.is_file() else ""
         release_date = _resolve_release_date(tag, repo_root, args.date)
         stamped = stamp_changelog_for_release(
             changelog_text,
@@ -412,7 +557,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if not args.dmg_name:
-        parser.error("--dmg-name is required unless only --bundle-changelog is requested")
+        parser.error(
+            "--dmg-name is required unless --check-only or --bundle-changelog is requested"
+        )
 
     sha_text = ""
     if args.sha256_file:
