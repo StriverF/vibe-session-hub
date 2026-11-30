@@ -4,13 +4,26 @@ import { renderAppearanceOptions } from "./theme.js";
 import { escapeHtml, formatTime, renderToolLogo, showToast } from "./utils.js";
 
 let configVersion = 0;
+let persistedConfigVersion = 0;
 let syncedConfigVersion = 0;
-let saveSeq = 0;
+let lastPersistedDisabledTools = [];
+let saveLoopPromise = null;
 let onAfterSyncCallback = null;
 let onRefreshFacetsCallback = null;
 
 function syncDirtyFlag() {
   state.indexConfigDirty = configVersion !== syncedConfigVersion;
+}
+
+export function syncPersistedDisabledToolsFromServer(serverDisabledTools) {
+  const normalized = Array.isArray(serverDisabledTools)
+    ? [...serverDisabledTools]
+    : [];
+  lastPersistedDisabledTools = normalized;
+  if (saveLoopPromise || persistedConfigVersion < configVersion) {
+    return;
+  }
+  state.disabledIndexTools = [...normalized];
 }
 
 function formatIcloudStatusLine(facets, syncConfig) {
@@ -184,15 +197,79 @@ export function renderSettingsModal() {
   renderSettingsTabState(enabledCount);
 }
 
+async function flushDisabledToolSaves() {
+  let lastSaveSucceeded = true;
+  while (persistedConfigVersion < configVersion) {
+    const targetVersion = configVersion;
+    const snapshot = Array.isArray(state.disabledIndexTools)
+      ? [...state.disabledIndexTools]
+      : [];
+    try {
+      const res = await saveDisabledIndexTools(snapshot);
+      if (
+        res &&
+        res.ok &&
+        Array.isArray(res.preferences?.disabled_index_tools)
+      ) {
+        lastPersistedDisabledTools = [...res.preferences.disabled_index_tools];
+        persistedConfigVersion = targetVersion;
+        lastSaveSucceeded = true;
+        if (configVersion === targetVersion) {
+          state.disabledIndexTools = [...lastPersistedDisabledTools];
+        }
+        syncDirtyFlag();
+        renderSettingsModal();
+      } else {
+        throw new Error((res && res.error) || "save_failed");
+      }
+    } catch (_) {
+      lastSaveSucceeded = false;
+      if (configVersion === targetVersion) {
+        state.disabledIndexTools = [...lastPersistedDisabledTools];
+        configVersion = persistedConfigVersion;
+        syncDirtyFlag();
+        showToast("保存索引设置失败，请稍后重试");
+        renderSettingsModal();
+        break;
+      }
+    }
+  }
+  return lastSaveSucceeded;
+}
+
+function ensureDisabledToolSavesFlushed() {
+  if (!saveLoopPromise && persistedConfigVersion < configVersion) {
+    saveLoopPromise = flushDisabledToolSaves().finally(() => {
+      saveLoopPromise = null;
+    });
+  }
+  return saveLoopPromise || Promise.resolve(true);
+}
+
 export async function runManualSync({ reason = "manual" } = {}) {
   if (state.isSyncing) return null;
-  const syncStartVersion = configVersion;
   state.isSyncing = true;
   renderSettingsModal();
 
+  let syncSucceeded = false;
   try {
+    while (persistedConfigVersion < configVersion || saveLoopPromise) {
+      const savedOk = await ensureDisabledToolSavesFlushed();
+      if (!savedOk && persistedConfigVersion === configVersion) {
+        if (reason === "config" && syncedConfigVersion === persistedConfigVersion) {
+          return null;
+        }
+        break;
+      }
+    }
+    if (reason === "config" && syncedConfigVersion === persistedConfigVersion) {
+      return null;
+    }
+
+    const syncStartVersion = persistedConfigVersion;
     const info = await syncNow({ force_local: true });
     if (info && info.ok !== false) {
+      syncSucceeded = true;
       syncedConfigVersion = syncStartVersion;
       syncDirtyFlag();
       if (info.last_sync_at) {
@@ -217,31 +294,23 @@ export async function runManualSync({ reason = "manual" } = {}) {
   } finally {
     state.isSyncing = false;
     renderSettingsModal();
+    if (
+      syncSucceeded &&
+      state.indexConfigDirty &&
+      els.settingsModal &&
+      els.settingsModal.classList.contains("hidden")
+    ) {
+      runManualSync({ reason: "config" });
+    }
   }
 }
 
-async function persistDisabledTools(nextDisabled, prevDisabled) {
-  const reqId = ++saveSeq;
+function persistDisabledTools(nextDisabled) {
   state.disabledIndexTools = [...nextDisabled];
   configVersion += 1;
   syncDirtyFlag();
   renderSettingsModal();
-
-  try {
-    const res = await saveDisabledIndexTools(nextDisabled);
-    if (reqId !== saveSeq) return;
-    if (res && res.ok && Array.isArray(res.preferences?.disabled_index_tools)) {
-      state.disabledIndexTools = [...res.preferences.disabled_index_tools];
-      renderSettingsModal();
-      return;
-    }
-    throw new Error((res && res.error) || "save_failed");
-  } catch (_) {
-    if (reqId !== saveSeq) return;
-    state.disabledIndexTools = [...prevDisabled];
-    showToast("保存索引设置失败，请稍后重试");
-    renderSettingsModal();
-  }
+  return ensureDisabledToolSavesFlushed();
 }
 
 export async function toggleIndexTool(toolId, enabled) {
@@ -255,13 +324,13 @@ export async function toggleIndexTool(toolId, enabled) {
   }
   const canonicalOrder = getIndexableTools().map((t) => t.tool);
   const next = canonicalOrder.filter((id) => nextSet.has(id));
-  await persistDisabledTools(next, prev);
+  await persistDisabledTools(next);
 }
 
 export async function enableAllIndexTools() {
   const prev = Array.isArray(state.disabledIndexTools) ? [...state.disabledIndexTools] : [];
   if (!prev.length) return;
-  await persistDisabledTools([], prev);
+  await persistDisabledTools([]);
 }
 
 export function openSettingsModal() {

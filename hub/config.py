@@ -692,6 +692,9 @@ def get_preferences(preferences_file: Path | None = None) -> dict[str, Any]:
     return prefs
 
 
+_PREFERENCES_LOCK = threading.Lock()
+
+
 def update_preferences(
     theme: str | None = None,
     port: int | None = None,
@@ -699,16 +702,17 @@ def update_preferences(
     preferences_file: Path | None = None,
 ) -> dict[str, Any]:
     target_file = preferences_file or PREFERENCES_FILE
-    prefs = get_preferences(preferences_file=target_file)
-    if theme and theme in VALID_THEMES:
-        prefs["theme"] = theme
-    if port is not None:
-        parsed_port = parse_port(port, default=0)
-        if parsed_port:
-            prefs["port"] = parsed_port
-    if disabled_index_tools is not None:
-        prefs["disabled_index_tools"] = normalize_disabled_index_tools(
-            list(disabled_index_tools)
-        )
-    _write_json_atomic(target_file, prefs)
-    return prefs
+    with _PREFERENCES_LOCK:
+        prefs = get_preferences(preferences_file=target_file)
+        if theme and theme in VALID_THEMES:
+            prefs["theme"] = theme
+        if port is not None:
+            parsed_port = parse_port(port, default=0)
+            if parsed_port:
+                prefs["port"] = parsed_port
+        if disabled_index_tools is not None:
+            prefs["disabled_index_tools"] = normalize_disabled_index_tools(
+                list(disabled_index_tools)
+            )
+        _write_json_atomic(target_file, prefs)
+        return prefs

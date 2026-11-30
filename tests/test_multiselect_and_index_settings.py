@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -356,6 +358,248 @@ class TestMultiSelectAndIndexSettings(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 store.close()
+
+    def test_concurrent_update_preferences_preserves_independent_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "preferences.json"
+            errors: list[Exception] = []
+            barrier = threading.Barrier(2)
+
+            def write_theme() -> None:
+                try:
+                    barrier.wait()
+                    for _ in range(25):
+                        config_mod.update_preferences(
+                            theme="forest-sage", preferences_file=prefs_file
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            def write_disabled() -> None:
+                try:
+                    barrier.wait()
+                    for _ in range(25):
+                        config_mod.update_preferences(
+                            disabled_index_tools=["codex", "cursor"],
+                            preferences_file=prefs_file,
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=write_theme)
+            t2 = threading.Thread(target=write_disabled)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            self.assertEqual(errors, [])
+            final_prefs = config_mod.get_preferences(preferences_file=prefs_file)
+            self.assertEqual(final_prefs["theme"], "forest-sage")
+            self.assertEqual(final_prefs["disabled_index_tools"], ["codex", "cursor"])
+
+    def test_settings_js_serializes_saves_and_awaits_persistence_before_sync(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed in this environment")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        settings_url = (repo_root / "static" / "js" / "settings.js").as_uri()
+        state_url = (repo_root / "static" / "js" / "state.js").as_uri()
+
+        script = f"""
+import assert from "node:assert/strict";
+
+function makeClassList(initial = []) {{
+  const set = new Set(initial);
+  return {{
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c))),
+    contains: (c) => set.has(c),
+  }};
+}}
+
+function makeEl(id, initialClasses = []) {{
+  return {{
+    id,
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    classList: makeClassList(initialClasses),
+    addEventListener: () => {{}},
+    querySelectorAll: () => [],
+  }};
+}}
+
+const elements = new Map([
+  ["toast", makeEl("toast", ["hidden"])],
+  ["settingsModal", makeEl("settingsModal")],
+  ["syncNowBtn", makeEl("syncNowBtn")],
+  ["syncNowBtnLabel", makeEl("syncNowBtnLabel")],
+  ["settingsPendingNotice", makeEl("settingsPendingNotice", ["hidden"])],
+]);
+
+globalThis.document = {{
+  documentElement: {{ dataset: {{ theme: "prism-aurora" }} }},
+  getElementById: (id) => elements.get(id) || null,
+}};
+globalThis.window = {{ location: {{ origin: "http://127.0.0.1:17380" }} }};
+
+function deferred() {{
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+  return {{ promise, resolve, reject }};
+}}
+
+let prefInFlight = 0;
+let maxPrefInFlight = 0;
+const prefRequests = [];
+const syncRequests = [];
+const events = [];
+
+globalThis.fetch = (url, opts = {{}}) => {{
+  const body = opts.body ? JSON.parse(opts.body) : {{}};
+  if (url === "/api/preferences") {{
+    prefInFlight += 1;
+    maxPrefInFlight = Math.max(maxPrefInFlight, prefInFlight);
+    const d = deferred();
+    const rec = {{
+      disabled: body.disabled_index_tools,
+      resolveOk: () => {{
+        prefInFlight -= 1;
+        events.push(`pref:done:${{body.disabled_index_tools.join(",")}}`);
+        d.resolve({{
+          json: async () => ({{
+            ok: true,
+            preferences: {{ theme: "prism-aurora", disabled_index_tools: body.disabled_index_tools }},
+          }}),
+        }});
+      }},
+      rejectFail: () => {{
+        prefInFlight -= 1;
+        events.push(`pref:fail:${{body.disabled_index_tools.join(",")}}`);
+        d.resolve({{
+          json: async () => ({{ ok: false, error: "disk error" }}),
+        }});
+      }},
+    }};
+    events.push(`pref:start:${{body.disabled_index_tools.join(",")}}`);
+    prefRequests.push(rec);
+    return d.promise;
+  }}
+  if (url === "/api/sync") {{
+    const d = deferred();
+    events.push("sync:start");
+    syncRequests.push({{
+      resolveOk: () => {{
+        events.push("sync:done");
+        d.resolve({{
+          json: async () => ({{
+            ok: true,
+            total_sessions: 10,
+            elapsed_ms: 5,
+            last_sync_at: 1700000000000,
+          }}),
+        }});
+      }},
+    }});
+    return d.promise;
+  }}
+  throw new Error(`Unexpected fetch URL: ${{url}}`);
+}};
+
+const {{ state }} = await import({json.dumps(state_url)});
+const {{
+  runManualSync,
+  syncPersistedDisabledToolsFromServer,
+  toggleIndexTool,
+}} = await import({json.dumps(settings_url)});
+
+syncPersistedDisabledToolsFromServer([]);
+
+// 1. Rapid toggles serialize and coalesce without concurrent preference POSTs.
+const p1 = toggleIndexTool("codex", false);
+const p2 = toggleIndexTool("cursor", false);
+const p3 = toggleIndexTool("gemini", false);
+
+await Promise.resolve();
+assert.equal(prefRequests.length, 1, "Only one preference save should be in flight at a time");
+assert.deepEqual(prefRequests[0].disabled, ["codex"]);
+assert.equal(maxPrefInFlight, 1);
+
+// Server hydration arriving while save is in flight must not clobber optimistic toggles.
+syncPersistedDisabledToolsFromServer([]);
+assert.deepEqual(state.disabledIndexTools, ["codex", "cursor", "gemini"]);
+
+prefRequests[0].resolveOk();
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(prefRequests.length, 2, "Coalesced follow-up save should send latest snapshot");
+assert.deepEqual(prefRequests[1].disabled, ["codex", "cursor", "gemini"]);
+assert.equal(maxPrefInFlight, 1);
+
+// 2. Starting sync while save #2 is still pending must wait for persistence before /api/sync.
+const syncP = runManualSync({{ reason: "manual" }});
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(syncRequests.length, 0, "/api/sync must not start before pending preference save finishes");
+
+prefRequests[1].resolveOk();
+await Promise.all([p1, p2, p3]);
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(syncRequests.length, 1, "/api/sync should start once preference save finishes");
+assert.ok(
+  events.indexOf("pref:done:codex,cursor,gemini") < events.indexOf("sync:start"),
+  `Expected pref save completion before sync start: ${{JSON.stringify(events)}}`
+);
+
+// 3. A new toggle made mid-sync must remain dirty after that sync finishes.
+const p4 = toggleIndexTool("antigravity", false);
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(prefRequests.length, 3);
+prefRequests[2].resolveOk();
+await p4;
+
+syncRequests[0].resolveOk();
+await syncP;
+assert.equal(state.indexConfigDirty, true, "Mid-sync toggle must stay dirty until a subsequent sync");
+
+// Apply the mid-sync toggle cleanly.
+const syncP2 = runManualSync({{ reason: "manual" }});
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(syncRequests.length, 2);
+syncRequests[1].resolveOk();
+await syncP2;
+assert.equal(state.indexConfigDirty, false);
+
+// 4. Failed save rolls back UI state and skips spurious config-triggered sync.
+const pFail = toggleIndexTool("grok-bot", false);
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(prefRequests.length, 4);
+const configSyncP = runManualSync({{ reason: "config" }});
+prefRequests[3].rejectFail();
+await pFail;
+const configSyncRes = await configSyncP;
+assert.equal(configSyncRes, null);
+assert.equal(syncRequests.length, 2, "Failed preference save must not trigger /api/sync");
+assert.deepEqual(state.disabledIndexTools, ["codex", "cursor", "gemini", "antigravity"]);
+assert.equal(state.indexConfigDirty, false);
+
+console.log("JS settings concurrency tests OK");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node settings.js behavioral test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("JS settings concurrency tests OK", proc.stdout)
 
 
 if __name__ == "__main__":

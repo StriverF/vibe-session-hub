@@ -17,6 +17,7 @@ import {
   bindSettingsEvents,
   closeSettingsModal,
   renderSettingsModal,
+  syncPersistedDisabledToolsFromServer,
 } from "./settings.js";
 import { els, state, updateToolCatalog } from "./state.js";
 import {
@@ -52,7 +53,7 @@ async function loadFacets() {
     applyThemeLocally(data.preferences.theme);
   }
   if (Array.isArray(data.preferences?.disabled_index_tools)) {
-    state.disabledIndexTools = [...data.preferences.disabled_index_tools];
+    syncPersistedDisabledToolsFromServer(data.preferences.disabled_index_tools);
   }
   if (data.sync_config && typeof data.sync_config === "object") {
     state.syncConfig = {
