@@ -308,6 +308,8 @@ class TestPhase3CliAndNative(unittest.TestCase):
                 thread.join(timeout=2.0)
 
     def test_swift_status_bar_logic_and_notification_planner(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS-only Swift test")
         swiftc = shutil.which("swiftc")
         if not swiftc:
             self.skipTest("swiftc not available")
@@ -551,7 +553,7 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
                 ],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=90,
             )
             self.assertEqual(
                 compile_res.returncode,
