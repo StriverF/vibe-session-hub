@@ -35,12 +35,27 @@ class CollectorEntry:
     collect: CollectorFn
 
 
-def connect_sqlite_ro(path: Path) -> sqlite3.Connection:
+def connect_sqlite_ro(path: Path, *, timeout: float = 1.0) -> sqlite3.Connection:
+    """Open an external SQLite DB strictly read-only while still reading live WAL (-wal) writes.
+
+    Tries `?mode=ro` + `PRAGMA query_only = ON` first so uncommitted-to-main-file WAL frames
+    (e.g. Codex `state_5.sqlite-wal`, `thread_history_1.sqlite-wal`) are visible immediately.
+    Falls back to `?immutable=1` only if `?mode=ro` fails (e.g. read-only directory without -shm).
+    """
     quoted = quote(str(path))
+    con: sqlite3.Connection | None = None
     try:
-        return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=timeout)
+        con.execute("PRAGMA query_only = ON")
+        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return con
     except Exception:
-        return sqlite3.connect(f"file:{quoted}?immutable=1", uri=True)
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+        return sqlite3.connect(f"file:{quoted}?immutable=1", uri=True, timeout=timeout)
 
 
 def unwrap_summary_value(val: Any) -> str:

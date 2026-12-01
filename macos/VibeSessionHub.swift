@@ -220,6 +220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var backendReady = false
     private var pendingOpenURL: URL?
     private var updater: AppUpdater!
+    private var statusBarController: StatusBarController?
+    private var isTerminating = false
     private var mouseEventMonitor: Any?
     private var lastLeftMouseDownEvent: NSEvent?
     private var currentThemeIsLight = false
@@ -247,6 +249,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "1.0.0" : trimmed
+    }
+
+    private var isDevBundle: Bool {
+        if ProcessInfo.processInfo.environment["VIBE_HUB_DEV"] == "1" {
+            return true
+        }
+        return (Bundle.main.bundleIdentifier ?? "").lowercased().hasSuffix(".dev")
     }
 
     private func userLaunchAgentPlistURL() -> URL {
@@ -346,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         setupUpdater()
         setupMainMenu()
         setupWindow()
+        setupStatusBar()
         applyBundleDockIcon()
         ensureBackendAndLoad()
         startICloudBridgeTimer()
@@ -355,6 +365,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     func applicationDidBecomeActive(_ notification: Notification) {
         syncICloudBridgeAsync()
+        statusBarController?.refreshNow()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isTerminating = true
+        return .terminateNow
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -382,6 +402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        statusBarController?.stop()
+        statusBarController = nil
         updater?.handleAppWillTerminate()
         if let monitor = mouseEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -392,6 +415,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "vibeHubWindow")
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "vibeHubLauncher")
         terminateLocalFallbackBackend()
+    }
+
+    private func showMainWindow() {
+        if window != nil {
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openLocalAntigravityFromStatusBar(sessionId: String, title: String, cwd: String) {
+        let shouldPrompt = !hasPromptedAccessibilityThisRun
+        if shouldPrompt && !AXIsProcessTrusted() {
+            hasPromptedAccessibilityThisRun = true
+        }
+        launcherQueue.async {
+            _ = AntigravityOpener.openSession(
+                sessionId: sessionId,
+                title: title,
+                cwd: cwd,
+                promptAccessibility: shouldPrompt
+            )
+        }
+    }
+
+    private func setupStatusBar() {
+        let controller = StatusBarController(
+            hubPort: hubPort,
+            onShowMainWindow: { [weak self] in
+                self?.showMainWindow()
+            },
+            onQuitApp: { [weak self] in
+                self?.isTerminating = true
+                NSApp.terminate(nil)
+            },
+            onOpenLocalAntigravity: { [weak self] sessionId, title, cwd in
+                self?.openLocalAntigravityFromStatusBar(sessionId: sessionId, title: title, cwd: cwd)
+            }
+        )
+        controller.start()
+        self.statusBarController = controller
     }
 
     private func setupUpdater() {
@@ -623,6 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let target = pendingOpenURL ?? hubURL
         pendingOpenURL = nil
         loadHubPage(url: target, clearCache: clearCache)
+        statusBarController?.refreshNow()
     }
 
     private func resolveBackendRoot() -> URL? {
@@ -880,6 +944,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         }
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isTerminating {
+            return true
+        }
+        sender.orderOut(nil)
+        return false
+    }
+
     func windowWillEnterFullScreen(_ notification: Notification) {
         pushWindowMetricsToWebView(fullScreenOverride: true)
     }
@@ -986,6 +1058,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         cfg.userContentController = contentController
 
         webView = HubWebView(frame: rect, configuration: cfg)
+        if isDevBundle {
+            if #available(macOS 13.3, *) {
+                webView.isInspectable = true
+            }
+        }
         webView.uiDelegate = self
         webView.navigationDelegate = self
         webView.autoresizingMask = [.width, .height]
@@ -1277,13 +1354,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = ["-B", "-m", "hub.server", "--port", String(hubPort)]
+        var serverArgs = ["-B", "-m", "hub.server", "--port", String(hubPort)]
+        if isDevBundle {
+            serverArgs.append("--dev")
+        }
+        proc.arguments = serverArgs
         proc.currentDirectoryURL = backendRoot
 
         var env = ProcessInfo.processInfo.environment
         env["VIBE_HUB_PORT"] = String(hubPort)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        if isDevBundle {
+            env["VIBE_HUB_DEV"] = "1"
+        }
         if let helperPath = resolveSendURLHelperPath() {
             env["VIBE_HUB_SEND_URL_BIN"] = helperPath
         }
@@ -1346,9 +1430,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 let backendNeedsBridgeStatus = (health["icloud_status"] as? String) != "synced_via_app"
                 var pulledRemoteChange = false
                 var bridgeAccessible = false
-                let scopes: [(sub: String, ownFile: String)] = [
-                    ("nodes", "\(machineId).jsonl"),
-                    ("manual_links", "\(machineId)-links.jsonl"),
+                let scopes: [(sub: String, ownFile: String, ext: String)] = [
+                    ("nodes", "\(machineId).jsonl", "jsonl"),
+                    ("manual_links", "\(machineId)-links.jsonl", "jsonl"),
+                    ("live", "\(machineId).json", "json"),
                 ]
 
                 for scope in scopes {
@@ -1383,7 +1468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
                     // PULL strictly remote machines' shards (content-hashed + atomic write)
                     if let cFiles = try? fm.contentsOfDirectory(at: cDir, includingPropertiesForKeys: nil) {
-                        for cf in cFiles where cf.pathExtension == "jsonl"
+                        for cf in cFiles where cf.pathExtension == scope.ext
                             && !cf.lastPathComponent.hasPrefix(".")
                             && cf.lastPathComponent != scope.ownFile {
                             let lf = lDir.appendingPathComponent(cf.lastPathComponent)
@@ -1554,6 +1639,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 }
             case "requestMetrics":
                 pushWindowMetricsToWebView()
+            case "hardReload":
+                loadHubPage(url: hubURL, clearCache: true)
             default:
                 break
             }

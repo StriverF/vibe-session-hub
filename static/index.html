@@ -32,61 +32,133 @@
       <div class="brand">
         <img class="brand-logo" src="/icons/logo.png" alt="Vibe Session Hub" draggable="false" />
         <span class="brand-name">Vibe Session Hub</span>
-        <button id="machineBadgeBtn" class="machine-chip" title="点击修改当前电脑显示名称">
-          <span class="status-dot"></span>
-          <span id="currentMachineIcon" class="machine-chip-icon" aria-hidden="true"></span>
-          <span id="currentMachineName">加载中…</span>
-        </button>
       </div>
+      <nav class="top-nav-tabs" role="tablist" aria-label="主视图切换" data-no-drag>
+        <button
+          type="button"
+          id="tabWorkbenchBtn"
+          class="top-nav-tab active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="workbenchView"
+          data-tab="workbench"
+          title="多机多 Agent 活跃工作台 (⌘1)"
+        >
+          <svg class="top-nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="2.4" y="2.4" width="5.4" height="5.4" rx="1.4" stroke="currentColor" stroke-width="1.55"/>
+            <rect x="10.2" y="2.4" width="5.4" height="5.4" rx="1.4" stroke="currentColor" stroke-width="1.55"/>
+            <rect x="2.4" y="10.2" width="5.4" height="5.4" rx="1.4" stroke="currentColor" stroke-width="1.55"/>
+            <rect x="10.2" y="10.2" width="5.4" height="5.4" rx="1.4" stroke="currentColor" stroke-width="1.55"/>
+          </svg>
+          <span>工作台</span>
+          <span id="tabWorkbenchBadge" class="top-nav-badge hidden" aria-hidden="true"></span>
+        </button>
+        <button
+          type="button"
+          id="tabSearchBtn"
+          class="top-nav-tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="searchView"
+          data-tab="search"
+          title="跨设备历史会话与 PR 秒搜 (⌘2 / ⌘K)"
+        >
+          <svg class="top-nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="8.1" cy="8.1" r="4.9" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M11.8 11.8L15.4 15.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+          </svg>
+          <span>会话搜索</span>
+        </button>
+      </nav>
       <div class="topbar-actions">
-        <span id="syncMeta" class="sync-meta">正在读取索引…</span>
+        <span id="syncMeta" class="sync-meta">正在读取状态…</span>
         <div id="updateControl" class="update-control" data-no-drag aria-live="polite"></div>
-        <button id="openLinkModalBtn" class="btn btn-ghost">+ 关联 PR / 网页会话</button>
-        <button id="openSettingsModalBtn" class="btn btn-secondary settings-trigger-btn" title="设置（索引同步、工具管理与配色主题）">
+        <button
+          id="openSettingsModalBtn"
+          class="btn btn-secondary settings-trigger-btn"
+          title="设置（索引同步、关联 PR / 网页会话、双机直连与配色主题）"
+          aria-label="设置"
+        >
           <svg class="settings-trigger-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M10 12.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2Z" stroke="currentColor" stroke-width="1.6"/>
             <path d="M16.1 10c0-.4-.04-.79-.11-1.17l1.56-1.2a.45.45 0 0 0 .11-.58l-1.48-2.56a.45.45 0 0 0-.55-.2l-1.84.74a5.9 5.9 0 0 0-2.02-1.17l-.28-1.96a.45.45 0 0 0-.45-.38H8.06a.45.45 0 0 0-.45.38l-.28 1.96a5.9 5.9 0 0 0-2.02 1.17l-1.84-.74a.45.45 0 0 0-.55.2L1.44 7.05a.45.45 0 0 0 .11.58l1.56 1.2a6.2 6.2 0 0 0 0 2.34l-1.56 1.2a.45.45 0 0 0-.11.58l1.48 2.56c.11.2.35.28.55.2l1.84-.74c.6.48 1.28.88 2.02 1.17l.28 1.96c.04.22.23.38.45.38h2.98c.22 0 .41-.16.45-.38l.28-1.96c.74-.29 1.42-.69 2.02-1.17l1.84.74c.2.08.44 0 .55-.2l1.48-2.56a.45.45 0 0 0-.11-.58l-1.56-1.2c.07-.38.11-.77.11-1.17Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
           </svg>
-          <span>设置</span>
           <span id="settingsSyncIndicator" class="settings-sync-spinner hidden" aria-hidden="true"></span>
         </button>
       </div>
     </header>
 
-    <section class="search-section">
-      <div class="search-box">
-        <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <path d="M13.5 13.5L17.5 17.5M15.5 9C15.5 12.5899 12.5899 15.5 9 15.5C5.41015 15.5 2.5 12.5899 2.5 9C2.5 5.41015 5.41015 2.5 9 2.5C12.5899 2.5 15.5 5.41015 15.5 9Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
-        </svg>
-        <input
-          id="searchInput"
-          type="search"
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="输入 PR 编号（如 5590、#6306）、Git 分支名、报错或业务关键词…  (⌘K 聚焦，↑↓ 选择，↵ 打开/复制)"
-        />
-        <button id="clearSearchBtn" class="clear-btn hidden" title="清空 (Esc)">✕</button>
-      </div>
+    <!-- 视图 1：极简岛屿式活跃工作台（默认首页） -->
+    <div id="workbenchView" class="view-shell" role="tabpanel" aria-labelledby="tabWorkbenchBtn">
+      <section class="wb-toolbar">
+        <div class="wb-toolbar-left">
+          <button type="button" id="workbenchSyncChip" class="wb-sync-chip wb-sync-chip-btn" title="点击配置双机局域网直连与同步方式">
+            <span class="wb-sync-dot"></span>
+            <span id="workbenchSyncLabel">连接实时监控…</span>
+          </button>
+        </div>
+        <div class="wb-toolbar-right">
+          <button type="button" id="openWorkbenchToolsBtn" class="btn btn-secondary btn-sm" title="选择工作台常驻展示的常用 Agent 工具">
+            常用工具
+          </button>
+          <button
+            type="button"
+            id="refreshWorkbenchBtn"
+            class="btn btn-ghost btn-icon-sm wb-refresh-btn"
+            title="立即刷新活跃状态"
+            aria-label="立即刷新活跃状态"
+          >
+            <svg class="wb-refresh-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M14.7 9a5.7 5.7 0 0 1-9.74 4.03L3.75 11.82M3.3 9a5.7 5.7 0 0 1 9.74-4.03l1.21 1.21M14.25 3.45v2.85H11.4M3.75 14.55V11.7h2.85" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </section>
 
-      <div class="filters-bar">
-        <div id="machineFilters" class="pill-group"></div>
-        <div class="divider-v"></div>
-        <div id="toolFilters" class="pill-group"></div>
-        <label class="pr-toggle">
-          <input id="onlyPrCheckbox" type="checkbox" />
-          <span>仅看含 PR (<span id="prTotalCount">0</span>)</span>
-        </label>
-      </div>
+      <main id="workbenchList" class="wb-canvas" aria-label="多机多工具活跃工作台">
+        <div class="wb-canvas-inner">
+          <div class="empty-list">正在检测各电脑活跃 Agent 会话…</div>
+        </div>
+      </main>
+    </div>
 
-      <div id="prBanner" class="pr-banner hidden"></div>
-    </section>
+    <!-- 视图 2：全量会话与 PR 历史搜索（独立保留状态与滚动位置） -->
+    <div id="searchView" class="view-shell hidden" role="tabpanel" aria-labelledby="tabSearchBtn">
+      <section class="search-section">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M13.5 13.5L17.5 17.5M15.5 9C15.5 12.5899 12.5899 15.5 9 15.5C5.41015 15.5 2.5 12.5899 2.5 9C2.5 5.41015 5.41015 2.5 9 2.5C12.5899 2.5 15.5 5.41015 15.5 9Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+          <input
+            id="searchInput"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="输入 PR 编号（如 5590、#6306）、Git 分支名、报错或业务关键词…  (⌘K 聚焦，↑↓ 选择，↵ 打开/复制)"
+          />
+          <button id="clearSearchBtn" class="clear-btn hidden" title="清空 (Esc)">✕</button>
+        </div>
 
-    <main class="workspace">
-      <section id="resultsList" class="results-list" aria-label="会话列表"></section>
-      <aside id="detailPane" class="detail-pane" aria-label="会话详情">
-        <div class="empty-detail">选择左侧任意会话查看上下文与跨机跳转操作</div>
-      </aside>
-    </main>
+        <div class="filters-bar">
+          <div id="machineFilters" class="pill-group"></div>
+          <div class="divider-v"></div>
+          <div id="toolFilters" class="pill-group"></div>
+          <label class="pr-toggle">
+            <input id="onlyPrCheckbox" type="checkbox" />
+            <span>仅看含 PR (<span id="prTotalCount">0</span>)</span>
+          </label>
+        </div>
+
+        <div id="prBanner" class="pr-banner hidden"></div>
+      </section>
+
+      <main class="workspace">
+        <section id="resultsList" class="results-list" aria-label="会话列表"></section>
+        <aside id="detailPane" class="detail-pane" aria-label="会话详情">
+          <div class="empty-detail">选择左侧任意会话查看上下文与跨机跳转操作</div>
+        </aside>
+      </main>
+    </div>
   </div>
 
   <!-- 软件更新与更新内容面板 -->
@@ -146,6 +218,21 @@
         </button>
         <button
           type="button"
+          id="settingsTabLan"
+          class="settings-tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="settingsPanelLan"
+          data-settings-tab="lan"
+        >
+          <svg class="settings-tab-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3.5 7.2a7.8 7.8 0 0 1 11 0M5.8 9.8a4.6 4.6 0 0 1 6.4 0M8.2 12.6a1.1 1.1 0 1 1 1.6 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <span>双机直连</span>
+          <span id="settingsLanTabDot" class="settings-tab-dot settings-tab-dot-lan hidden" aria-hidden="true"></span>
+        </button>
+        <button
+          type="button"
           id="settingsTabTheme"
           class="settings-tab"
           role="tab"
@@ -190,6 +277,27 @@
           <span>索引范围已更新并保存。可点击上方「同步并应用」立即刷新，或在关闭设置时自动同步。</span>
         </div>
 
+        <div class="settings-quick-bar">
+          <div class="settings-quick-item">
+            <div class="settings-quick-info">
+              <span class="settings-quick-title">关联 PR / 外部网页会话</span>
+              <span class="settings-quick-desc">手动绑定 PR 编号或登记 Gemini / ChatGPT / Grok 网页端会话</span>
+            </div>
+            <button type="button" id="openLinkModalBtn" class="btn btn-secondary btn-sm">+ 关联 PR / 网页会话</button>
+          </div>
+          <div class="settings-quick-item">
+            <div class="settings-quick-info">
+              <span class="settings-quick-title">当前设备显示名称</span>
+              <span class="settings-quick-desc">跨设备同步与工作台分组时用于区分本机</span>
+            </div>
+            <button type="button" id="machineBadgeBtn" class="machine-chip" title="点击修改当前电脑显示名称">
+              <span class="status-dot"></span>
+              <span id="currentMachineIcon" class="machine-chip-icon" aria-hidden="true"></span>
+              <span id="currentMachineName">加载中…</span>
+            </button>
+          </div>
+        </div>
+
         <div class="settings-index-section">
           <div class="settings-section-head">
             <div class="settings-section-title-group">
@@ -200,6 +308,80 @@
           </div>
           <p class="settings-index-desc">取消勾选暂不使用的 Agent 工具后，自动与手动同步都将跳过其本地扫描以减少性能消耗；仅作用于当前设备，重新勾选可随时恢复。</p>
           <div id="indexToolsGrid" class="index-tools-grid"></div>
+        </div>
+      </div>
+
+      <div id="settingsPanelLan" class="settings-panel hidden" role="tabpanel" aria-labelledby="settingsTabLan">
+        <div id="lanLocalOnlyBanner" class="settings-pending-notice hidden">
+          <span>当前运行于仅本地模式（VIBE_HUB_LOCAL_ONLY=1），局域网双机直连已按安全规则禁用。</span>
+        </div>
+
+        <div class="lan-config-card">
+          <div class="lan-config-main">
+            <div class="lan-config-head">
+              <span class="settings-sync-title">局域网双机直连</span>
+              <span id="lanRunStatusBadge" class="lan-status-pill">未启用</span>
+            </div>
+            <p class="settings-sync-submeta">
+              独立于本机主服务（主服务仍严格仅监听 127.0.0.1），采用 6 位一次性配对码与 HMAC-SHA256 签名认证。直连后实时状态延迟 &lt; 1 秒，并支持在 A 电脑一键直接弹起 B 电脑目标会话窗口；断网自动切回 iCloud 兜底。
+            </p>
+          </div>
+          <label class="index-tool-switch" title="开启或关闭局域网双机直连">
+            <input type="checkbox" id="lanEnableToggle" class="index-tool-checkbox" aria-label="开启局域网双机直连" />
+            <span class="index-tool-slider" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <div class="lan-grid">
+          <div class="lan-box">
+            <div class="lan-box-head">
+              <span class="appearance-heading">1. 本机提供配对码</span>
+              <div class="lan-port-inline">
+                <label for="lanPortInput">端口</label>
+                <input id="lanPortInput" type="number" min="1024" max="65535" value="17385" />
+                <button type="button" id="lanSavePortBtn" class="btn btn-ghost btn-xs">应用</button>
+              </div>
+            </div>
+            <div id="lanLocalAddrList" class="lan-addr-row"></div>
+            <div class="lan-code-area">
+              <div id="lanCodeDisplay" class="lan-code-box hidden">
+                <span id="lanCodeDigits" class="lan-code-digits">------</span>
+                <span id="lanCodeCountdown" class="lan-code-timer">有效 180s</span>
+              </div>
+              <button type="button" id="lanGenCodeBtn" class="btn btn-primary btn-sm">生成 6 位配对码</button>
+            </div>
+          </div>
+
+          <div class="lan-box">
+            <div class="lan-box-head">
+              <span class="appearance-heading">2. 配对另一台电脑</span>
+              <button type="button" id="lanDiscoverBtn" class="update-link-btn">扫描局域网设备</button>
+            </div>
+            <div id="lanDiscoveredList" class="lan-discovered-list hidden"></div>
+            <form id="lanPairForm" class="lan-pair-form">
+              <div class="lan-pair-row">
+                <input id="lanPairHost" type="text" placeholder="对方 IP 或主机名（如 192.168.1.42）" autocomplete="off" />
+                <input id="lanPairPort" type="number" min="1" max="65535" value="17385" title="对方直连端口" />
+              </div>
+              <div class="lan-pair-row">
+                <input id="lanPairCode" type="text" inputmode="numeric" maxlength="6" placeholder="输入对方显示的 6 位配对码" autocomplete="off" />
+                <button type="submit" id="lanPairSubmitBtn" class="btn btn-primary btn-sm">立即配对</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="lan-peers-section">
+          <div class="settings-section-head">
+            <div class="settings-section-title-group">
+              <span class="appearance-heading">已配对设备</span>
+              <span id="lanPeersCount" class="settings-enabled-count">0 台</span>
+            </div>
+            <button type="button" id="lanRefreshStatusBtn" class="update-link-btn">刷新状态</button>
+          </div>
+          <div id="lanPeersList" class="lan-peers-list">
+            <div class="lan-peers-empty">暂未配对其他电脑</div>
+          </div>
         </div>
       </div>
 
@@ -271,6 +453,33 @@
           <button type="submit" class="btn btn-primary">保存并同步到 iCloud</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 工作台常用工具配置面板 -->
+  <div id="workbenchToolsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="workbenchToolsModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="workbenchToolsModalTitle">工作台常用工具</h2>
+          <p class="modal-subtitle">勾选的工具将常驻显示在电脑下方；即使暂无活跃会话，也会提示「空闲可用」方便随时分配新任务。</p>
+        </div>
+        <button type="button" id="closeWorkbenchToolsModalBtn" class="icon-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-section-head">
+          <div class="settings-section-title-group">
+            <span class="appearance-heading">常驻监控列表</span>
+            <span id="workbenchToolsCount" class="settings-enabled-count">已选 0 / 0</span>
+          </div>
+          <button type="button" id="resetWorkbenchToolsBtn" class="update-link-btn">恢复默认</button>
+        </div>
+        <div id="workbenchToolsGrid" class="index-tools-grid"></div>
+      </div>
+      <div class="modal-footer settings-modal-footer">
+        <span class="settings-footer-note">未勾选的工具若有活跃会话时仍会临时展示，结束后自动收起</span>
+        <button type="button" id="doneWorkbenchToolsModalBtn" class="btn btn-primary">完成</button>
+      </div>
     </div>
   </div>
 

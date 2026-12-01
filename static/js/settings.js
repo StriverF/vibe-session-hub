@@ -10,6 +10,7 @@ let lastPersistedDisabledTools = [];
 let saveLoopPromise = null;
 let onAfterSyncCallback = null;
 let onRefreshFacetsCallback = null;
+let onOpenLanTabCallback = null;
 
 function syncDirtyFlag() {
   state.indexConfigDirty = configVersion !== syncedConfigVersion;
@@ -54,7 +55,12 @@ function getIndexableTools() {
 }
 
 function renderSettingsTabState(enabledCount) {
-  const activeTab = state.settingsTab === "theme" ? "theme" : "index";
+  const activeTab =
+    state.settingsTab === "theme"
+      ? "theme"
+      : state.settingsTab === "lan"
+        ? "lan"
+        : "index";
   if (els.settingsTabs) {
     for (const btn of els.settingsTabs.querySelectorAll("button[data-settings-tab]")) {
       const isSelected = btn.dataset.settingsTab === activeTab;
@@ -64,6 +70,9 @@ function renderSettingsTabState(enabledCount) {
   }
   if (els.settingsPanelIndex) {
     els.settingsPanelIndex.classList.toggle("hidden", activeTab !== "index");
+  }
+  if (els.settingsPanelLan) {
+    els.settingsPanelLan.classList.toggle("hidden", activeTab !== "lan");
   }
   if (els.settingsPanelTheme) {
     els.settingsPanelTheme.classList.toggle("hidden", activeTab !== "theme");
@@ -77,6 +86,9 @@ function renderSettingsTabState(enabledCount) {
   if (els.settingsFooterNote) {
     if (activeTab === "theme") {
       els.settingsFooterNote.textContent = "配色方案实时生效，并自动保存至本机偏好";
+    } else if (activeTab === "lan") {
+      els.settingsFooterNote.textContent =
+        "配对凭证以 0600 权限仅存本机；局域网不可达时自动回退 iCloud 同步";
     } else {
       els.settingsFooterNote.textContent =
         enabledCount === 0
@@ -87,8 +99,12 @@ function renderSettingsTabState(enabledCount) {
 }
 
 export function setSettingsTab(tab) {
-  state.settingsTab = tab === "theme" ? "theme" : "index";
+  state.settingsTab =
+    tab === "theme" ? "theme" : tab === "lan" ? "lan" : "index";
   renderSettingsModal();
+  if (state.settingsTab === "lan" && typeof onOpenLanTabCallback === "function") {
+    Promise.resolve(onOpenLanTabCallback()).catch(() => {});
+  }
 }
 
 export function renderSettingsModal() {
@@ -333,10 +349,16 @@ export async function enableAllIndexTools() {
   await persistDisabledTools([]);
 }
 
-export function openSettingsModal() {
+export function openSettingsModal(initialTab = null) {
   if (!els.settingsModal) return;
+  if (initialTab === "index" || initialTab === "lan" || initialTab === "theme") {
+    state.settingsTab = initialTab;
+  }
   renderSettingsModal();
   els.settingsModal.classList.remove("hidden");
+  if (state.settingsTab === "lan" && typeof onOpenLanTabCallback === "function") {
+    Promise.resolve(onOpenLanTabCallback()).catch(() => {});
+  }
   if (onRefreshFacetsCallback && !state.isSyncing) {
     Promise.resolve(onRefreshFacetsCallback()).catch(() => {});
   }
@@ -350,12 +372,17 @@ export function closeSettingsModal() {
   }
 }
 
-export function bindSettingsEvents({ onAfterSync, onRefreshFacets } = {}) {
+export function bindSettingsEvents({
+  onAfterSync,
+  onRefreshFacets,
+  onOpenLanTab,
+} = {}) {
   onAfterSyncCallback = onAfterSync || null;
   onRefreshFacetsCallback = onRefreshFacets || null;
+  onOpenLanTabCallback = onOpenLanTab || null;
 
   if (els.openSettingsModalBtn) {
-    els.openSettingsModalBtn.addEventListener("click", openSettingsModal);
+    els.openSettingsModalBtn.addEventListener("click", () => openSettingsModal());
   }
   if (els.closeSettingsModalBtn) {
     els.closeSettingsModalBtn.addEventListener("click", closeSettingsModal);

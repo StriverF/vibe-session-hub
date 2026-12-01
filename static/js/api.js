@@ -61,6 +61,84 @@ export function saveDisabledIndexTools(disabledIndexTools) {
   });
 }
 
+export function saveWorkbenchTools(workbenchTools) {
+  return postApi("/api/preferences", {
+    workbench_tools: Array.isArray(workbenchTools) ? workbenchTools : [],
+  });
+}
+
+export async function fetchLiveSnapshot({ refresh = false } = {}) {
+  const url = refresh ? "/api/live/snapshot?refresh=1" : "/api/live/snapshot";
+  const res = await fetch(url, { cache: "no-store" });
+  return res.json();
+}
+
+export function markLiveSessionDone(uid, { updatedAt = 0, undo = false } = {}) {
+  return postApi("/api/live/done", {
+    uid,
+    updated_at: Number(updatedAt || 0),
+    undo: Boolean(undo),
+  });
+}
+
+export function ackLiveSessionRead(uid, { updatedAt = 0 } = {}) {
+  return postApi("/api/live/ack", {
+    uid,
+    updated_at: Number(updatedAt || 0),
+  });
+}
+
+export function openLocalToolApp(tool) {
+  return postApi("/api/live/open-tool", { tool });
+}
+
+export async function fetchLanStatus() {
+  const res = await fetch("/api/lan/status", { cache: "no-store" });
+  return res.json();
+}
+
+export async function discoverLanPeers() {
+  const res = await fetch("/api/lan/discover", { cache: "no-store" });
+  return res.json();
+}
+
+export function saveLanConfig({ enabled, port } = {}) {
+  const payload = {};
+  if (typeof enabled === "boolean") payload.enabled = enabled;
+  if (port !== undefined && port !== null && port !== "") payload.port = Number(port);
+  return postApi("/api/lan/config", payload);
+}
+
+export function generateLanPairingCode() {
+  return postApi("/api/lan/pairing-code", {});
+}
+
+export function pairLanPeer({ host, port, code }) {
+  return postApi("/api/lan/pair", {
+    host: String(host || "").trim(),
+    port: port ? Number(port) : undefined,
+    code: String(code || "").trim(),
+  });
+}
+
+export function unpairLanPeer(machineId) {
+  return postApi("/api/lan/unpair", { machine_id: machineId });
+}
+
+export function remoteOpenOnLanPeer({
+  machineId,
+  uid = "",
+  tool = "",
+  action = "open_session",
+}) {
+  return postApi("/api/lan/remote-open", {
+    machine_id: machineId,
+    uid,
+    tool,
+    action,
+  });
+}
+
 const pendingNativeLauncher = new Map();
 let nativeLauncherSeq = 0;
 

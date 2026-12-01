@@ -15,6 +15,7 @@ from .base import (
     FileParseCache,
     build_session_record,
     clean_text,
+    connect_sqlite_ro,
     dedupe_preserve_order,
     extract_content_text,
     extract_prs_from_raw,
@@ -41,14 +42,14 @@ def collect_codex_sessions(
     results: list[dict[str, Any]] = []
     con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(f"file:{quote(str(state_db))}?immutable=1", uri=True)
+        con = connect_sqlite_ro(state_db)
         con.row_factory = sqlite3.Row
         threads = con.execute(
             """
             SELECT id, title, name, cwd, git_branch, first_user_message, preview,
                    created_at_ms, updated_at_ms, created_at, updated_at, archived, rollout_path
             FROM threads
-            ORDER BY updated_at_ms DESC
+            ORDER BY COALESCE(updated_at_ms, updated_at * 1000, 0) DESC
             """
         ).fetchall()
     except Exception as exc:
@@ -64,7 +65,7 @@ def collect_codex_sessions(
     hist_con: sqlite3.Connection | None = None
     if hist_db.exists():
         try:
-            hist_con = sqlite3.connect(f"file:{quote(str(hist_db))}?immutable=1", uri=True)
+            hist_con = connect_sqlite_ro(hist_db)
         except Exception as exc:
             logger.debug("Failed to open Codex history DB %s: %s", hist_db, exc)
             hist_con = None

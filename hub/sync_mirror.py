@@ -240,21 +240,28 @@ class ICloudSyncMirror:
 
             icloud_nodes = self.paths.icloud_sync_root / "nodes"
             icloud_links = self.paths.icloud_sync_root / "manual_links"
+            icloud_live = self.paths.icloud_sync_root / "live"
             changed = False
             try:
                 icloud_nodes.mkdir(parents=True, exist_ok=True)
                 icloud_links.mkdir(parents=True, exist_ok=True)
+                icloud_live.mkdir(parents=True, exist_ok=True)
                 self._trigger_downloads(icloud_nodes, True)
                 self._trigger_downloads(icloud_links, True)
+                self._trigger_downloads(icloud_live, True)
 
                 own_node_name = f"{machine_id}.jsonl"
                 own_links_name = f"{machine_id}-links.jsonl"
+                own_live_name = f"{machine_id}.json"
 
                 changed |= self._sync_directory_scope(
                     self.paths.nodes_dir, icloud_nodes, own_node_name
                 )
                 changed |= self._sync_directory_scope(
                     self.paths.manual_links_dir, icloud_links, own_links_name
+                )
+                changed |= self._sync_directory_scope(
+                    self.paths.live_dir, icloud_live, own_live_name, pattern="*.json"
                 )
 
                 self.icloud_access = "direct"
@@ -267,9 +274,46 @@ class ICloudSyncMirror:
                     self.icloud_status = "local_fallback"
                 return False
 
+    def mirror_live(self, machine_id: str) -> bool:
+        """Lightweight directional iCloud mirror strictly for live/<machine_id>.json hot shards."""
+        if not self.paths.is_icloud_enabled(self.local_only):
+            self.icloud_access = "disabled"
+            self.icloud_status = "local_only"
+            return False
+
+        lock_path = self.paths.local_sync_root / ".live-sync.lock"
+        with try_sync_file_lock(lock_path) as acquired:
+            if not acquired:
+                return False
+
+            icloud_live = self.paths.icloud_sync_root / "live"
+            try:
+                self.paths.live_dir.mkdir(parents=True, exist_ok=True)
+                icloud_live.mkdir(parents=True, exist_ok=True)
+                self._trigger_downloads(icloud_live, True)
+                changed = self._sync_directory_scope(
+                    self.paths.live_dir,
+                    icloud_live,
+                    f"{machine_id}.json",
+                    pattern="*.json",
+                )
+                self.icloud_access = "direct"
+                self.icloud_status = "synced"
+                return changed
+            except OSError as exc:
+                logger.debug("iCloud live mirror skipped due to OSError: %s", exc)
+                self.icloud_access = "permission_denied"
+                if self.icloud_status != "synced_via_app":
+                    self.icloud_status = "local_fallback"
+                return False
+
     @staticmethod
     def _sync_directory_scope(
-        local_dir: Path, cloud_dir: Path, own_filename: str
+        local_dir: Path,
+        cloud_dir: Path,
+        own_filename: str,
+        *,
+        pattern: str = "*.jsonl",
     ) -> bool:
         changed = False
         # PUSH strictly this machine's own file (content-hashed + atomic write)
@@ -282,7 +326,7 @@ class ICloudSyncMirror:
                 changed = True
 
         # PULL strictly remote machines' files
-        for remote_file in sorted(cloud_dir.glob("*.jsonl")):
+        for remote_file in sorted(cloud_dir.glob(pattern)):
             if remote_file.name.startswith(".") or remote_file.name == own_filename:
                 continue
             dest = local_dir / remote_file.name
