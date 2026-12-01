@@ -928,7 +928,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 tool=str(body.get("tool") or ""),
                 action=str(body.get("action") or "open_session"),
             )
-            self._send_json(res, status=200 if res.get("ok") else 502)
+            if res.get("ok"):
+                status_code = 200
+            elif res.get("error") == "local_only":
+                status_code = 403
+            elif res.get("error") == "lan_disabled":
+                status_code = 400
+            else:
+                status_code = 502
+            self._send_json(res, status=status_code)
             return
 
         if path == "/api/manual-link":

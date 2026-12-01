@@ -464,13 +464,29 @@ class _LanPeerRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/peer/stream":
-            self._handle_peer_stream()
+            self._handle_peer_stream(peer)
             return
 
-    def _handle_peer_stream(self) -> None:
-        self.close_connection = True
+    def _handle_peer_stream(self, peer: dict[str, Any]) -> None:
         mgr = self._manager()
+        peer_mid = str(peer.get("machine_id") or "")
+        peer_secret = str(peer.get("secret_hex") or "")
+        stream_stop = threading.Event()
+        if not mgr.register_inbound_stream(
+            peer_mid, peer_secret, stream_stop, self.connection
+        ):
+            self._send_json({"ok": False, "error": "Unauthorized"}, status=401)
+            return
+
+        self.close_connection = True
         stop_event = mgr._stop_event
+
+        def _is_still_allowed() -> bool:
+            return (
+                not stop_event.is_set()
+                and not stream_stop.is_set()
+                and mgr.is_peer_authorized(peer_mid, peer_secret)
+            )
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -487,13 +503,19 @@ class _LanPeerRequestHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            if not _is_still_allowed():
+                return
             initial = mgr.build_local_peer_shard()
+            if not _is_still_allowed():
+                return
             last_rev = int(initial.get("revision") or 0)
             _push(initial)
 
-            while not stop_event.is_set():
-                nxt = mgr.wait_local_shard_update(last_rev, timeout_sec=12.0)
-                if stop_event.is_set():
+            while _is_still_allowed():
+                nxt = mgr.wait_local_shard_update(
+                    last_rev, timeout_sec=12.0, stream_stop=stream_stop
+                )
+                if not _is_still_allowed():
                     break
                 if nxt is not None:
                     last_rev = int(nxt.get("revision") or last_rev)
@@ -503,6 +525,8 @@ class _LanPeerRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
+        finally:
+            mgr.unregister_inbound_stream(peer_mid, stream_stop, self.connection)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -607,6 +631,8 @@ class LanPeerManager:
         # Runtime remote connection state & latest LAN shards
         self._remote_state: dict[str, dict[str, Any]] = {}
         self._workers: dict[str, tuple[threading.Event, threading.Thread, list[Any]]] = {}
+        # Active inbound /peer/stream connections by peer_mid -> set of (stream_stop, sock)
+        self._inbound_streams: dict[str, set[tuple[threading.Event, Any]]] = {}
 
         self._load_peers()
 
@@ -743,6 +769,7 @@ class LanPeerManager:
             self._stop_event.set()
             self._stop_bonjour_advertiser_locked()
             self._stop_all_workers_locked()
+            revoked_socks = self._revoke_inbound_streams_locked(None)
             srv = self._server
             thread = self._server_thread
             self._server = None
@@ -751,11 +778,7 @@ class LanPeerManager:
             for rs in self._remote_state.values():
                 rs["connected"] = False
 
-        if self._live_monitor is not None:
-            try:
-                self._live_monitor.wake_all_waiters()
-            except Exception:
-                pass
+        self._shutdown_revoked_sockets(revoked_socks)
         if srv is not None:
             try:
                 srv.shutdown()
@@ -1010,10 +1033,12 @@ class LanPeerManager:
                 "secret_hex": secret_hex,
                 "paired_at": now_ms,
             }
+            revoked_socks = self._revoke_inbound_streams_locked(remote_mid)
             self._save_peers()
             self._sync_peer_workers_locked()
             my_port = self._listen_port
 
+        self._shutdown_revoked_sockets(revoked_socks)
         self._notify_live_monitor()
         return 200, {
             "ok": True,
@@ -1121,15 +1146,83 @@ class LanPeerManager:
                 "secret_hex": secret_hex,
                 "paired_at": now_ms,
             }
+            revoked_socks = self._revoke_inbound_streams_locked(remote_mid)
             self._save_peers()
             self._sync_peer_workers_locked()
 
+        self._shutdown_revoked_sockets(revoked_socks)
         self._notify_live_monitor()
         return {
             "ok": True,
             "peer": self._public_peer_info(remote_mid),
             "status": self.get_status(),
         }
+
+    def is_peer_authorized(self, peer_mid: str, secret_hex: str) -> bool:
+        if self.local_only or self._stop_event.is_set() or not peer_mid or not secret_hex:
+            return False
+        with self._lock:
+            peer = self._peers.get(peer_mid)
+            if peer is None:
+                return False
+            return hmac.compare_digest(str(peer.get("secret_hex") or ""), secret_hex)
+
+    def register_inbound_stream(
+        self,
+        peer_mid: str,
+        secret_hex: str,
+        stream_stop: threading.Event,
+        sock: Any,
+    ) -> bool:
+        with self._lock:
+            peer = self._peers.get(peer_mid)
+            if (
+                self.local_only
+                or self._stop_event.is_set()
+                or peer is None
+                or not hmac.compare_digest(str(peer.get("secret_hex") or ""), secret_hex)
+            ):
+                stream_stop.set()
+                return False
+            self._inbound_streams.setdefault(peer_mid, set()).add((stream_stop, sock))
+            return True
+
+    def unregister_inbound_stream(
+        self, peer_mid: str, stream_stop: threading.Event, sock: Any
+    ) -> None:
+        with self._lock:
+            bucket = self._inbound_streams.get(peer_mid)
+            if bucket is not None:
+                bucket.discard((stream_stop, sock))
+                if not bucket:
+                    self._inbound_streams.pop(peer_mid, None)
+
+    def _revoke_inbound_streams_locked(self, peer_mid: str | None) -> list[Any]:
+        sockets: list[Any] = []
+        if peer_mid is None:
+            entries = list(self._inbound_streams.items())
+            self._inbound_streams.clear()
+        else:
+            bucket = self._inbound_streams.pop(peer_mid, None)
+            entries = [(peer_mid, bucket)] if bucket else []
+        for _mid, bucket in entries:
+            for stream_stop, sock in list(bucket):
+                stream_stop.set()
+                if sock is not None:
+                    sockets.append(sock)
+        return sockets
+
+    def _shutdown_revoked_sockets(self, sockets: list[Any]) -> None:
+        if self._live_monitor is not None:
+            try:
+                self._live_monitor.wake_all_waiters()
+            except Exception:
+                pass
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
 
     def unpair(self, machine_id: str) -> dict[str, Any]:
         mid = str(machine_id or "").strip()
@@ -1139,10 +1232,12 @@ class LanPeerManager:
             peer = self._peers.pop(mid, None)
             self._remote_state.pop(mid, None)
             self._stop_worker_locked(mid)
+            revoked_socks = self._revoke_inbound_streams_locked(mid)
             if peer is not None:
                 self._save_peers()
 
-        if peer is not None:
+        self._shutdown_revoked_sockets(revoked_socks)
+        if peer is not None and not self.local_only and self.is_running():
             # Best-effort notify remote peer so it cleans up its side too
             threading.Thread(
                 target=self._send_signed_json_to_peer,
@@ -1155,11 +1250,13 @@ class LanPeerManager:
 
     def handle_incoming_unpair(self, peer_mid: str) -> None:
         with self._lock:
+            revoked_socks = self._revoke_inbound_streams_locked(peer_mid)
             if peer_mid in self._peers:
                 self._peers.pop(peer_mid, None)
                 self._remote_state.pop(peer_mid, None)
                 self._stop_worker_locked(peer_mid)
                 self._save_peers()
+        self._shutdown_revoked_sockets(revoked_socks)
         self._notify_live_monitor()
 
     def build_local_peer_shard(self) -> dict[str, Any]:
@@ -1182,13 +1279,27 @@ class LanPeerManager:
         }
 
     def wait_local_shard_update(
-        self, last_revision: int, *, timeout_sec: float = 12.0
+        self,
+        last_revision: int,
+        *,
+        timeout_sec: float = 12.0,
+        stream_stop: threading.Event | None = None,
     ) -> dict[str, Any] | None:
         if self._live_monitor is None:
-            self._stop_event.wait(timeout_sec)
+            deadline = time.monotonic() + max(0.1, float(timeout_sec))
+            while not self._stop_event.is_set() and not (
+                stream_stop is not None and stream_stop.is_set()
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._stop_event.wait(min(remaining, 0.2))
             return None
         return self._live_monitor.wait_for_local_revision(
-            last_revision, timeout_sec=timeout_sec, stop_event=self._stop_event
+            last_revision,
+            timeout_sec=timeout_sec,
+            stop_event=self._stop_event,
+            extra_stop_event=stream_stop,
         )
 
     def handle_incoming_open(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1299,6 +1410,18 @@ class LanPeerManager:
         tool: str = "",
         action: str = "open_session",
     ) -> dict[str, Any]:
+        if self.local_only:
+            return {
+                "ok": False,
+                "error": "local_only",
+                "message": "当前处于仅本地模式（VIBE_HUB_LOCAL_ONLY=1），已禁止发起局域网远程打开请求",
+            }
+        if not self.is_running():
+            return {
+                "ok": False,
+                "error": "lan_disabled",
+                "message": "局域网双机直连未开启，请在「设置 → 双机直连」中启用后再试",
+            }
         mid = str(machine_id or "").strip()
         with self._lock:
             peer = dict(self._peers[mid]) if mid in self._peers else None

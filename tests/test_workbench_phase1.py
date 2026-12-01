@@ -1011,6 +1011,167 @@ class TestWorkbenchPhase1(unittest.TestCase):
                 scon.close()
                 hcon.close()
 
+    def test_cli_timestamps_stay_stable_and_icloud_shard_publishes_heartbeat(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t0 = 1_800_000_000_000
+            clock = [t0]
+            icloud_root = root / "icloud"
+            icloud_root.mkdir(parents=True, exist_ok=True)
+
+            # Part A: CLI process timestamps stay stable across unchanged polls & survive mark_done
+            paths_cli = config_mod.HubPaths.from_state_dir(
+                root / "state_cli", icloud_root=root / "no-icloud"
+            )
+            cp_cli = _make_empty_collector_paths(root / "clients_cli")
+            cli_cwd = ["/Users/dev/project-alpha"]
+            cli_procs = [
+                (100, 1, "??", "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                (4242, 100, "ttys009", "claude"),
+            ]
+            mon_cli = live_mod.LiveMonitor(
+                paths=paths_cli,
+                local_only=True,
+                collector_paths=cp_cli,
+                now_ms_fn=lambda: clock[0],
+                ps_provider=lambda: list(cli_procs),
+                cwd_resolver=lambda pids: {4242: cli_cwd[0]} if 4242 in pids else {},
+            )
+
+            snap1 = mon_cli.refresh(sync_icloud=False)
+            mid_cli = snap1["machines"][0]["machine_id"]
+            cd_tool1 = _find_tool(snap1, mid_cli, "claude-desktop")
+            assert cd_tool1 is not None
+            self.assertEqual(len(cd_tool1["sessions"]), 1)
+            s1 = cd_tool1["sessions"][0]
+            cli_uid = s1["uid"]
+            self.assertEqual(s1["created_at"], t0)
+            self.assertEqual(s1["status_since"], t0)
+            self.assertEqual(s1["updated_at"], t0)
+
+            # Unchanged scan 15s later keeps exact same timestamps
+            clock[0] = t0 + 15_000
+            snap2 = mon_cli.refresh(sync_icloud=False)
+            cd_tool2 = _find_tool(snap2, mid_cli, "claude-desktop")
+            assert cd_tool2 is not None
+            s2 = cd_tool2["sessions"][0]
+            self.assertEqual(s2["created_at"], t0)
+            self.assertEqual(s2["status_since"], t0)
+            self.assertEqual(s2["updated_at"], t0)
+
+            # Marking done hides the CLI card and keeps it hidden across subsequent unchanged scans
+            mon_cli.mark_done(cli_uid)
+            clock[0] = t0 + 45_000
+            snap3 = mon_cli.refresh(sync_icloud=False)
+            cd_tool3 = _find_tool(snap3, mid_cli, "claude-desktop")
+            assert cd_tool3 is not None
+            self.assertEqual(cd_tool3["sessions"], [])
+
+            # Observable change (cwd changed) advances activity timestamp & revives the CLI card
+            cli_cwd[0] = "/Users/dev/project-beta"
+            clock[0] = t0 + 90_000
+            snap4 = mon_cli.refresh(sync_icloud=False)
+            cd_tool4 = _find_tool(snap4, mid_cli, "claude-desktop")
+            assert cd_tool4 is not None
+            self.assertEqual(len(cd_tool4["sessions"]), 1)
+            s4 = cd_tool4["sessions"][0]
+            self.assertEqual(s4["created_at"], t0)
+            self.assertEqual(s4["status_since"], t0 + 90_000)
+            self.assertEqual(s4["updated_at"], t0 + 90_000)
+
+            # Part B: Bounded iCloud live shard heartbeat keeps unchanged Mac online past 5-min stale window
+            clock[0] = t0
+            paths_a = config_mod.HubPaths.from_state_dir(
+                root / "state_a", icloud_root=icloud_root
+            )
+            paths_b = config_mod.HubPaths.from_state_dir(
+                root / "state_b", icloud_root=icloud_root
+            )
+            paths_a.machine_file.parent.mkdir(parents=True, exist_ok=True)
+            paths_b.machine_file.parent.mkdir(parents=True, exist_ok=True)
+            paths_a.machine_file.write_text(
+                json.dumps(
+                    {
+                        "machine_id": "mac-heartbeat-a",
+                        "machine_name": "Mac A",
+                        "machine_type": "macbook-pro",
+                        "created_at": t0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            paths_b.machine_file.write_text(
+                json.dumps(
+                    {
+                        "machine_id": "mac-heartbeat-b",
+                        "machine_name": "Mac B",
+                        "machine_type": "mac-studio",
+                        "created_at": t0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mon_a = live_mod.LiveMonitor(
+                paths=paths_a,
+                local_only=False,
+                collector_paths=_make_empty_collector_paths(root / "clients_a"),
+                now_ms_fn=lambda: clock[0],
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+                live_shard_heartbeat_ms=120_000,
+            )
+            mon_b = live_mod.LiveMonitor(
+                paths=paths_b,
+                local_only=False,
+                collector_paths=_make_empty_collector_paths(root / "clients_b"),
+                now_ms_fn=lambda: clock[0],
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+                live_shard_heartbeat_ms=120_000,
+            )
+
+            snap_a0 = mon_a.refresh(sync_icloud=True, force_icloud=True)
+            mid_a = snap_a0["machines"][0]["machine_id"]
+            shard_a_path = paths_a.live_dir / f"{mid_a}.json"
+            self.assertEqual(
+                json.loads(shard_a_path.read_text(encoding="utf-8"))["updated_at"], t0
+            )
+
+            # Before heartbeat interval (60s < 120s), unchanged shard must NOT churn disk
+            clock[0] = t0 + 60_000
+            mon_a.refresh(sync_icloud=True)
+            self.assertEqual(
+                json.loads(shard_a_path.read_text(encoding="utf-8"))["updated_at"], t0
+            )
+
+            # Past heartbeat interval (180s), shard refreshes timestamp & mirrors to iCloud
+            clock[0] = t0 + 180_000
+            mon_a.refresh(sync_icloud=True)
+            self.assertEqual(
+                json.loads(shard_a_path.read_text(encoding="utf-8"))["updated_at"],
+                t0 + 180_000,
+            )
+
+            # Past 5-min REMOTE_ONLINE_STALE_MS since t0 (360s), another heartbeat keeps Mac A online on Mac B!
+            clock[0] = t0 + 360_000
+            mon_a.refresh(sync_icloud=True)
+            snap_b = mon_b.refresh(sync_icloud=True, force_icloud=True)
+            mac_a_on_b = next(m for m in snap_b["machines"] if m["machine_id"] == mid_a)
+            self.assertFalse(mac_a_on_b["is_local"])
+            self.assertTrue(mac_a_on_b["live_online"])
+            self.assertEqual(mac_a_on_b["last_live_at"], t0 + 360_000)
+
+            # When Mac A genuinely stops refreshing for > 5 min, Mac B marks it offline
+            clock[0] = t0 + 360_000 + live_mod.REMOTE_ONLINE_STALE_MS + 10_000
+            snap_b_offline = mon_b.refresh(sync_icloud=True, force_icloud=True)
+            mac_a_off = next(
+                m for m in snap_b_offline["machines"] if m["machine_id"] == mid_a
+            )
+            self.assertFalse(mac_a_off["is_local"])
+            self.assertFalse(mac_a_off["live_online"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -577,6 +577,9 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
         self.assertIn("StatusBarController.swift", pkg_text)
         self.assertIn("-framework UserNotifications", pkg_text)
 
+        if sys.platform != "darwin":
+            self.skipTest("macOS AppKit/WebKit SDK required for full app typecheck")
+
         swiftc = shutil.which("swiftc")
         if not swiftc:
             self.skipTest("swiftc not available")

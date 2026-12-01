@@ -431,6 +431,186 @@ class TestLanPeerPhase2(unittest.TestCase):
                 store_a.close()
                 store_b.close()
 
+    def test_unpair_revokes_existing_inbound_stream_and_remote_open_enforces_mode(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_ms = 1_800_000_000_000
+            paths_a = config_mod.HubPaths.from_state_dir(
+                root / "state_a", icloud_root=root / "icloud"
+            )
+            config_mod.update_machine_name(
+                "Node Alpha", machine_file=paths_a.machine_file
+            )
+            cp_a = _empty_collector_paths(root / "clients_a")
+            mon_a = live_mod.LiveMonitor(
+                paths=paths_a,
+                local_only=False,
+                collector_paths=cp_a,
+                now_ms_fn=lambda: now_ms,
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+            )
+            lan_a = lan_mod.LanPeerManager(
+                paths=paths_a,
+                local_only=False,
+                live_monitor=mon_a,
+                bind_host="127.0.0.1",
+                enable_bonjour=False,
+                now_ms_fn=lambda: now_ms,
+            )
+            ok, msg = lan_a.start(port=0)
+            self.assertTrue(ok, msg)
+            port_a = lan_a.listen_port()
+            peer_mid = "mac-revoked-peer"
+            try:
+                # Pair mac-revoked-peer with Node A
+                code_res = lan_a.generate_pairing_code()
+                self.assertTrue(code_res["ok"])
+                st_p, pair_resp = lan_a.handle_incoming_pair(
+                    {
+                        "code": code_res["code"],
+                        "machine_id": peer_mid,
+                        "machine_name": "Peer X",
+                        "peer_port": 17399,
+                    },
+                    "127.0.0.1",
+                )
+                self.assertEqual(st_p, 200)
+                secret_hex = pair_resp["secret_hex"]
+
+                # Open persistent /peer/stream connection from mac-revoked-peer
+                headers = lan_mod.build_signed_headers(
+                    sender_id=peer_mid,
+                    secret_hex=secret_hex,
+                    method="GET",
+                    path="/peer/stream",
+                    body_bytes=b"",
+                    now_ms=now_ms,
+                )
+                conn = http.client.HTTPConnection("127.0.0.1", port_a, timeout=3.0)
+                try:
+                    conn.request("GET", "/peer/stream", headers=headers)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+
+                    # Consume initial live_shard event
+                    init_lines: list[str] = []
+                    while True:
+                        line = resp.readline().decode("utf-8", errors="ignore")
+                        self.assertTrue(line, "expected initial SSE shard before EOF")
+                        init_lines.append(line)
+                        if line in ("\n", "\r\n"):
+                            break
+                    self.assertIn("event: live_shard", "".join(init_lines))
+
+                    # Unpair mac-revoked-peer while its inbound stream is STILL open
+                    unpair_res = lan_a.unpair(peer_mid)
+                    self.assertTrue(unpair_res["ok"])
+
+                    # Trigger a brand-new local shard change on Node A after unpair
+                    mon_a.mark_done(
+                        "mac-a:codex:post-unpair-secret-session",
+                        updated_at=now_ms + 500,
+                        broadcast_lan=False,
+                    )
+
+                    # The revoked stream MUST close without delivering the post-unpair shard
+                    trailing = resp.read().decode("utf-8", errors="ignore")
+                    self.assertNotIn("post-unpair-secret-session", trailing)
+                finally:
+                    conn.close()
+            finally:
+                lan_a.stop()
+
+            # Persist a peer in peers.json, then verify local_only & disabled LAN both block remote_open
+            paths_a.peers_file.parent.mkdir(parents=True, exist_ok=True)
+            paths_a.peers_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "peers": {
+                            "mac-persisted-peer": {
+                                "machine_id": "mac-persisted-peer",
+                                "machine_name": "Persisted Mac",
+                                "machine_type": "mac-studio",
+                                "host": "127.0.0.1",
+                                "port": 17398,
+                                "secret_hex": "aa" * 32,
+                                "paired_at": now_ms,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) Disabled LAN (local_only=False, listener stopped) must reject remote_open with zero network I/O
+            lan_disabled = lan_mod.LanPeerManager(
+                paths=paths_a,
+                local_only=False,
+                bind_host="127.0.0.1",
+                enable_bonjour=False,
+            )
+            with mock.patch.object(lan_disabled, "_send_signed_json_to_peer") as spy_disabled:
+                ro_dis = lan_disabled.remote_open(
+                    machine_id="mac-persisted-peer", uid="mac-persisted-peer:codex:s1"
+                )
+                self.assertFalse(ro_dis["ok"])
+                self.assertEqual(ro_dis["error"], "lan_disabled")
+                spy_disabled.assert_not_called()
+
+            # 2) local_only=True must reject remote_open (both directly and over HTTP) & skip outbound unpair notify
+            store_lo = storage_mod.SessionHubStore(paths=paths_a, local_only=True)
+            mon_lo = live_mod.LiveMonitor(
+                paths=paths_a,
+                local_only=True,
+                collector_paths=cp_a,
+                now_ms_fn=lambda: now_ms,
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+            )
+            lan_lo = lan_mod.LanPeerManager(
+                paths=paths_a,
+                local_only=True,
+                live_monitor=mon_lo,
+                store=store_lo,
+                bind_host="127.0.0.1",
+                enable_bonjour=False,
+            )
+            srv_lo = server_mod.create_http_server(
+                store=store_lo,
+                host="127.0.0.1",
+                port=0,
+                live_monitor=mon_lo,
+                lan_peer_manager=lan_lo,
+            )
+            port_lo = srv_lo.server_address[1]
+            t_lo = threading.Thread(target=srv_lo.serve_forever, daemon=True)
+            t_lo.start()
+            try:
+                with mock.patch.object(lan_lo, "_send_signed_json_to_peer") as spy_lo:
+                    st_lo, body_lo = _post_json(
+                        f"http://127.0.0.1:{port_lo}/api/lan/remote-open",
+                        {
+                            "machine_id": "mac-persisted-peer",
+                            "uid": "mac-persisted-peer:codex:s1",
+                        },
+                    )
+                    self.assertEqual(st_lo, 403)
+                    self.assertFalse(body_lo["ok"])
+                    self.assertEqual(body_lo["error"], "local_only")
+
+                    unp_lo = lan_lo.unpair("mac-persisted-peer")
+                    self.assertTrue(unp_lo["ok"])
+                    spy_lo.assert_not_called()
+            finally:
+                srv_lo.request_shutdown(delay_sec=0.0)
+                t_lo.join(timeout=5)
+                srv_lo.server_close()
+                store_lo.close()
+
 
 if __name__ == "__main__":
     unittest.main()

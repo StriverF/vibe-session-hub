@@ -54,6 +54,7 @@ ACK_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
 
 LIVE_POLL_INTERVAL_SEC = 1.5
 LIVE_ICLOUD_MIRROR_INTERVAL_SEC = 10.0
+LIVE_SHARD_HEARTBEAT_MS = 2 * 60 * 1000
 
 STATUS_PRIORITY: dict[str, int] = {
     "waiting": 0,
@@ -1755,6 +1756,7 @@ def _collect_cli_terminal_live(
     machine_type: str,
     now_ms: int,
     disabled_tools: set[str],
+    prev_cli_state: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect active CLI terminal agent sessions (strictly those attached to a real TTY)."""
     procs = ps_provider()
@@ -1776,16 +1778,40 @@ def _collect_cli_terminal_live(
         matched.append((pid, tty, tool_id, cmd))
 
     if not matched:
+        if prev_cli_state is not None:
+            prev_cli_state.clear()
         return []
 
     cwds = cwd_resolver([m[0] for m in matched])
     records: list[dict[str, Any]] = []
-    for pid, tty, tool_id, _cmd in matched:
+    next_state: dict[str, dict[str, Any]] = {}
+    for pid, tty, tool_id, cmd in matched:
         cwd = cwds.get(pid, "")
         folder = os.path.basename(cwd.rstrip("/")) if cwd else tty
         tty_path = tty if tty.startswith("/dev/") else f"/dev/{tty}"
         host_terminal = _detect_cli_host_terminal(pid, proc_map)
         sid = f"cli-{tty.replace('/', '_')}-{pid}"
+        uid = f"{machine_id}:{tool_id}:{sid}"
+        sig = (cwd, host_terminal, cmd)
+        prev = prev_cli_state.get(uid) if prev_cli_state is not None else None
+        if prev is not None:
+            created_at = int(prev.get("created_at") or now_ms)
+            if prev.get("sig") == sig:
+                status_since = int(prev.get("status_since") or created_at)
+                updated_at = int(prev.get("updated_at") or created_at)
+            else:
+                status_since = now_ms
+                updated_at = now_ms
+        else:
+            created_at = now_ms
+            status_since = now_ms
+            updated_at = now_ms
+        next_state[uid] = {
+            "sig": sig,
+            "created_at": created_at,
+            "status_since": status_since,
+            "updated_at": updated_at,
+        }
         title = (
             f"{folder}（{host_terminal} · {tty}）"
             if host_terminal
@@ -1798,7 +1824,7 @@ def _collect_cli_terminal_live(
         )
         records.append(
             {
-                "uid": f"{machine_id}:{tool_id}:{sid}",
+                "uid": uid,
                 "session_id": sid,
                 "tool": tool_id,
                 "tool_label": get_tool_label(tool_id),
@@ -1810,9 +1836,9 @@ def _collect_cli_terminal_live(
                 "has_unread": False,
                 "attention_type": None,
                 "attention_reason": "",
-                "status_since": now_ms,
-                "updated_at": now_ms,
-                "created_at": now_ms,
+                "status_since": status_since,
+                "updated_at": updated_at,
+                "created_at": created_at,
                 "cwd": cwd,
                 "branches": [],
                 "prs": [],
@@ -1827,6 +1853,9 @@ def _collect_cli_terminal_live(
                 "subagents": [],
             }
         )
+    if prev_cli_state is not None:
+        prev_cli_state.clear()
+        prev_cli_state.update(next_state)
     return records
 
 
@@ -1940,6 +1969,7 @@ class LiveMonitor:
         stale_working_ms: int = STALE_WORKING_MS,
         unread_window_ms: int = UNREAD_WINDOW_MS,
         waiting_window_ms: int = WAITING_WINDOW_MS,
+        live_shard_heartbeat_ms: int = LIVE_SHARD_HEARTBEAT_MS,
     ) -> None:
         self.paths = paths or get_default_paths()
         self.local_only = bool(local_only)
@@ -1952,6 +1982,7 @@ class LiveMonitor:
         self.stale_working_ms = int(stale_working_ms)
         self.unread_window_ms = int(unread_window_ms)
         self.waiting_window_ms = int(waiting_window_ms)
+        self.live_shard_heartbeat_ms = max(1_000, int(live_shard_heartbeat_ms))
 
         self._mirror = ICloudSyncMirror(self.paths, local_only=self.local_only)
         self._cond = threading.Condition(threading.RLock())
@@ -1965,6 +1996,7 @@ class LiveMonitor:
         self._last_refresh_mono = 0.0
         self._last_icloud_mirror_mono = 0.0
         self._last_live_shard_digest = ""
+        self._last_live_shard_write_ms = 0
 
         # Optional Phase 2 LAN Peer hooks (injected by HubHTTPServer / tests)
         self._lan_peers_provider: Callable[[], dict[str, dict[str, Any]]] | None = None
@@ -1973,6 +2005,8 @@ class LiveMonitor:
         # Edge-triggered tracking for tools without native read timestamps (e.g., Antigravity)
         self._ag_edge_prev: dict[str, tuple[str, int, int]] = {}
         self._ag_edge_unread: dict[str, int] = {}
+        # Stable process-instance timestamps for CLI agents across unchanged polls
+        self._cli_proc_state: dict[str, dict[str, Any]] = {}
 
         # Local persisted done_marks & read_acks: uid -> {"ts": watermark_ms, "at": recorded_ms}
         self._done_marks: dict[str, dict[str, int]] = {}
@@ -2150,6 +2184,7 @@ class LiveMonitor:
                 machine_type=mtype,
                 now_ms=now_ms,
                 disabled_tools=disabled_tools,
+                prev_cli_state=self._cli_proc_state,
             )
         )
 
@@ -2176,19 +2211,27 @@ class LiveMonitor:
             "done_marks": self._flat_watermarks(self._done_marks),
             "read_acks": self._flat_watermarks(self._read_acks),
         }
-        # Digest excluding updated_at so identical state doesn't churn disk or iCloud
+        # Digest excluding updated_at so identical state doesn't churn disk or iCloud,
+        # while still publishing a bounded heartbeat so remote iCloud readers know we're online.
         digest = hashlib.sha256(
             json.dumps(shard_body, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         shard_path = self.paths.live_dir / f"{mid}.json"
-        if digest == self._last_live_shard_digest and shard_path.is_file():
+        content_unchanged = digest == self._last_live_shard_digest and shard_path.is_file()
+        heartbeat_due = (
+            self._last_live_shard_write_ms <= 0
+            or now_ms < self._last_live_shard_write_ms
+            or (now_ms - self._last_live_shard_write_ms) >= self.live_shard_heartbeat_ms
+        )
+        if content_unchanged and not heartbeat_due:
             if not self._local_peer_shard:
                 self._local_peer_shard = dict(
                     shard_body, updated_at=now_ms, revision=self._local_revision
                 )
             return False
 
-        self._local_revision += 1
+        if not content_unchanged:
+            self._local_revision += 1
         full_payload = dict(
             shard_body, updated_at=now_ms, revision=self._local_revision
         )
@@ -2197,8 +2240,10 @@ class LiveMonitor:
             (json.dumps(full_payload, ensure_ascii=False) + "\n").encode("utf-8"),
         )
         self._last_live_shard_digest = digest
+        self._last_live_shard_write_ms = now_ms
         self._local_peer_shard = dict(full_payload)
-        self._cond.notify_all()
+        if not content_unchanged:
+            self._cond.notify_all()
         return True
 
     def get_local_peer_shard(self) -> dict[str, Any]:
@@ -2213,16 +2258,23 @@ class LiveMonitor:
         *,
         timeout_sec: float = 12.0,
         stop_event: threading.Event | None = None,
+        extra_stop_event: threading.Event | None = None,
     ) -> dict[str, Any] | None:
         deadline = time.monotonic() + max(0.1, float(timeout_sec))
         with self._cond:
             while self._local_revision <= last_local_revision:
-                if stop_event is not None and stop_event.is_set():
+                if (stop_event is not None and stop_event.is_set()) or (
+                    extra_stop_event is not None and extra_stop_event.is_set()
+                ):
                     return None
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 self._cond.wait(timeout=min(remaining, 0.5))
+            if (stop_event is not None and stop_event.is_set()) or (
+                extra_stop_event is not None and extra_stop_event.is_set()
+            ):
+                return None
             return dict(self._local_peer_shard)
 
     def _read_remote_live_shards(self, local_mid: str) -> list[dict[str, Any]]:
