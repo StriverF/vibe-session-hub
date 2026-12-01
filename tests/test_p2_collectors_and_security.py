@@ -1596,16 +1596,19 @@ print("SWIFT_UPGRADE_LOGIC_OK")
             rel_srv.shutdown()
             rel_srv.server_close()
 
-        # 4. Verify updateControl appears strictly BEFORE topbar actions in index.html
+        # 4. Verify updateControl appears strictly BEFORE settings button in topbar,
+        # and manual PR/web link trigger lives inside the Settings modal.
         html_text = (
             Path(__file__).resolve().parent.parent / "static" / "index.html"
         ).read_text(encoding="utf-8")
         update_pos = html_text.find('id="updateControl"')
-        link_pos = html_text.find('id="openLinkModalBtn"')
         settings_pos = html_text.find('id="openSettingsModalBtn"')
+        settings_modal_pos = html_text.find('id="settingsModal"')
+        link_pos = html_text.find('id="openLinkModalBtn"')
         self.assertGreater(update_pos, 0)
-        self.assertGreater(link_pos, update_pos)
-        self.assertGreater(settings_pos, link_pos)
+        self.assertGreater(settings_pos, update_pos)
+        self.assertGreater(settings_modal_pos, settings_pos)
+        self.assertGreater(link_pos, settings_modal_pos)
         self.assertNotIn('id="openThemeModalBtn"', html_text)
         self.assertIn('id="updateModal"', html_text)
 

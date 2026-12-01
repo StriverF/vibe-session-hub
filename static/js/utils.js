@@ -2,11 +2,52 @@ import { els, getServerBaseUrl, getToolIcon } from "./state.js";
 
 let toastTimer = null;
 
-export function showToast(msg) {
-  els.toast.textContent = msg;
+export function showToast(msg, options = null) {
+  const opts = options && typeof options === "object" ? options : null;
+  const hasAction =
+    Boolean(opts?.actionLabel) &&
+    typeof opts?.onAction === "function" &&
+    typeof document !== "undefined" &&
+    typeof document.createElement === "function";
+  const duration = Number(opts?.duration) || (hasAction ? 5000 : 2800);
+
+  if (hasAction) {
+    els.toast.innerHTML = "";
+    const textSpan = document.createElement("span");
+    textSpan.className = "toast-msg";
+    textSpan.textContent = String(msg || "");
+    els.toast.appendChild(textSpan);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-action-btn";
+    btn.textContent = String(opts.actionLabel);
+    btn.onclick = () => {
+      clearTimeout(toastTimer);
+      els.toast.classList.add("hidden");
+      opts.onAction();
+    };
+    els.toast.appendChild(btn);
+  } else {
+    els.toast.textContent = String(msg || "");
+  }
+
   els.toast.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 2800);
+  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), duration);
+}
+
+export function formatDuration(sinceMs) {
+  if (!sinceMs) return "";
+  const diff = Math.max(0, Date.now() - Number(sinceMs));
+  if (diff < 60_000) return "<1m";
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  return `${days}天`;
 }
 
 export function escapeHtml(str) {

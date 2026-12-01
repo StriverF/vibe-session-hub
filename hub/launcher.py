@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -11,12 +12,74 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
-from .tool_registry import APPROVED_DEEP_LINK_SCHEMES, get_tool_spec
+from .tool_registry import (
+    APPROVED_DEEP_LINK_SCHEMES,
+    VALID_INDEXABLE_TOOL_IDS,
+    get_tool_label,
+    get_tool_spec,
+)
 
 logger = logging.getLogger("vibe_session_hub.launcher")
 
 SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+SAFE_TTY_RE = re.compile(r"^/dev/ttys\d{1,5}$")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+TERMINAL_BUNDLE_IDS: dict[str, str] = {
+    "iTerm2": "com.googlecode.iterm2",
+    "Terminal": "com.apple.Terminal",
+    "Ghostty": "com.mitchellh.ghostty",
+    "Warp": "dev.warp.Warp-Stable",
+    "WezTerm": "com.github.wez.wezterm",
+    "Kitty": "net.kovidgoyal.kitty",
+    "Alacritty": "org.alacritty",
+}
+
+_ITERM2_SWITCH_APPLESCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          try
+            if (tty of s) is targetTty then
+              select t
+              select s
+              set index of w to 1
+              activate
+              return "FOUND"
+            end if
+          end try
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "NOT_FOUND"
+end run
+""".strip()
+
+_TERMINAL_APP_SWITCH_APPLESCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  tell application "Terminal"
+    repeat with w in windows
+      repeat with t in tabs of w
+        try
+          if (tty of t) is targetTty then
+            set selected of t to true
+            set frontmost of w to true
+            set index of w to 1
+            activate
+            return "FOUND"
+          end if
+        end try
+      end repeat
+    end repeat
+  end tell
+  return "NOT_FOUND"
+end run
+""".strip()
 
 
 def _bundle_id(tool_id: str) -> str:
@@ -666,6 +729,283 @@ def _open_gemini(session_id: str, cwd: str, title: str) -> dict[str, Any]:
     }
 
 
+def _normalize_cli_tty(raw_tty: str) -> str:
+    cleaned = str(raw_tty or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith("/dev/") and cleaned.startswith("ttys"):
+        cleaned = f"/dev/{cleaned}"
+    if not SAFE_TTY_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def _find_tmux_binary() -> str | None:
+    which = shutil.which("tmux")
+    if which and os.access(which, os.X_OK):
+        return which
+    for candidate in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _is_terminal_running(terminal_name: str) -> bool:
+    patterns: dict[str, tuple[str, ...]] = {
+        "iTerm2": ("/iterm.app/", "/iterm2.app/"),
+        "Terminal": ("/terminal.app/contents/macos/terminal",),
+        "Ghostty": ("/ghostty.app/",),
+        "Warp": ("/warp.app/",),
+        "WezTerm": ("/wezterm.app/",),
+        "Kitty": ("/kitty.app/",),
+        "Alacritty": ("/alacritty.app/",),
+    }
+    needles = patterns.get(terminal_name)
+    if not needles:
+        return False
+    return (
+        _find_process_pid(lambda cmd: any(n in cmd.lower() for n in needles))
+        is not None
+    )
+
+
+def _run_osascript(script: str, args: list[str], timeout: float = 4.0) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-", *args],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode == 0:
+            return True, (res.stdout or "").strip()
+        return False, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    except Exception as exc:
+        logger.debug("osascript failed: %s", exc)
+        return False, str(exc)
+
+
+def _switch_iterm2_tty(tty_path: str) -> tuple[bool, str]:
+    if not _is_terminal_running("iTerm2"):
+        return False, "not_running"
+    ok, out = _run_osascript(_ITERM2_SWITCH_APPLESCRIPT, [tty_path])
+    return (ok and out.strip() == "FOUND"), out
+
+
+def _switch_terminal_app_tty(tty_path: str) -> tuple[bool, str]:
+    if not _is_terminal_running("Terminal"):
+        return False, "not_running"
+    ok, out = _run_osascript(_TERMINAL_APP_SWITCH_APPLESCRIPT, [tty_path])
+    return (ok and out.strip() == "FOUND"), out
+
+
+def _activate_terminal_host_for_tty(client_tty: str = "", preferred_terminal: str = "") -> str:
+    """Bring the macOS terminal window hosting `client_tty` (or preferred/running terminal) to front."""
+    norm_client_tty = _normalize_cli_tty(client_tty)
+    if norm_client_tty:
+        ok_it, _ = _switch_iterm2_tty(norm_client_tty)
+        if ok_it:
+            return "iTerm2"
+        ok_tm, _ = _switch_terminal_app_tty(norm_client_tty)
+        if ok_tm:
+            return "Terminal"
+
+    if preferred_terminal and preferred_terminal in TERMINAL_BUNDLE_IDS:
+        ok, _ = _run_open(["/usr/bin/open", "-b", TERMINAL_BUNDLE_IDS[preferred_terminal]])
+        if ok:
+            return preferred_terminal
+
+    for term_name, bundle_id in TERMINAL_BUNDLE_IDS.items():
+        if _is_terminal_running(term_name):
+            ok, _ = _run_open(["/usr/bin/open", "-b", bundle_id])
+            if ok:
+                return term_name
+    return ""
+
+
+def _switch_tmux_pane_for_tty(tty_path: str) -> tuple[bool, str, str]:
+    """If `tty_path` is a live tmux pane, select its window/pane and return `(True, target, client_tty)`."""
+    tmux_bin = _find_tmux_binary()
+    if not tmux_bin:
+        return False, "", ""
+    try:
+        panes_out = subprocess.check_output(
+            [
+                tmux_bin,
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{window_index}\t#{pane_id}",
+            ],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return False, "", ""
+
+    matched_session = ""
+    matched_window = ""
+    matched_pane = ""
+    for line in panes_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        p_tty, s_name, w_idx, p_id = (p.strip() for p in parts[:4])
+        if p_tty == tty_path:
+            matched_session = s_name
+            matched_window = w_idx
+            matched_pane = p_id
+            break
+
+    if not matched_pane or not matched_session:
+        return False, "", ""
+
+    target_win = f"{matched_session}:{matched_window}"
+    try:
+        subprocess.run(
+            [tmux_bin, "select-window", "-t", target_win],
+            check=False,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [tmux_bin, "select-pane", "-t", matched_pane],
+            check=False,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        logger.debug("tmux pane selection failed for %s: %s", tty_path, exc)
+        return False, "", ""
+
+    client_tty = ""
+    try:
+        clients_out = subprocess.check_output(
+            [tmux_bin, "list-clients", "-F", "#{client_tty}\t#{client_session}"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        first_client_tty = ""
+        first_client_session = ""
+        for line in clients_out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            c_tty, c_sess = parts[0].strip(), parts[1].strip()
+            if not first_client_tty and c_tty:
+                first_client_tty = c_tty
+                first_client_session = c_sess
+            if c_sess == matched_session and c_tty:
+                client_tty = c_tty
+                break
+        if not client_tty and first_client_tty:
+            client_tty = first_client_tty
+            if first_client_session != matched_session:
+                subprocess.run(
+                    [tmux_bin, "switch-client", "-c", client_tty, "-t", matched_session],
+                    check=False,
+                    timeout=3,
+                    stderr=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                )
+    except Exception:
+        pass
+
+    return True, f"{target_win}.{matched_pane}", client_tty
+
+
+def open_cli_terminal_session(
+    *,
+    session_id: str,
+    cwd: str = "",
+    title: str = "",
+    cli_tty: str = "",
+    cli_pid: int | None = None,
+    cli_terminal: str = "",
+) -> dict[str, Any]:
+    """Explicit-click switch straight to a local CLI agent's terminal pane/tab."""
+    del session_id, cwd, title, cli_pid  # validated via strict TTY path only
+    tty_path = _normalize_cli_tty(cli_tty)
+    if not tty_path:
+        return {
+            "ok": False,
+            "message": "无效的终端 TTY 路径，无法切换 CLI 会话",
+            "action": "blocked",
+        }
+
+    term_hint = str(cli_terminal or "").strip()
+
+    # 1. tmux pane switch + focus host terminal window
+    if term_hint == "tmux" or not term_hint:
+        switched, tmux_target, client_tty = _switch_tmux_pane_for_tty(tty_path)
+        if switched:
+            host_app = _activate_terminal_host_for_tty(client_tty=client_tty)
+            suffix = f" 并切到 {host_app}" if host_app else ""
+            return {
+                "ok": True,
+                "action": "cli_tmux_switch",
+                "target": tmux_target or tty_path,
+                "message": f"已切换 tmux 窗格（{tmux_target or tty_path}）{suffix}",
+            }
+
+    # 2. iTerm2 exact TTY tab/session selection
+    if term_hint in ("iTerm2", ""):
+        ok_it, _ = _switch_iterm2_tty(tty_path)
+        if ok_it:
+            return {
+                "ok": True,
+                "action": "cli_iterm2_switch",
+                "target": tty_path,
+                "message": f"已切换到 iTerm2 对应会话标签页（{tty_path}）",
+            }
+
+    # 3. macOS Terminal.app exact TTY tab selection
+    if term_hint in ("Terminal", ""):
+        ok_tm, _ = _switch_terminal_app_tty(tty_path)
+        if ok_tm:
+            return {
+                "ok": True,
+                "action": "cli_terminal_switch",
+                "target": tty_path,
+                "message": f"已切换到 Terminal 对应会话标签页（{tty_path}）",
+            }
+
+    # 4. Activate detected terminal app bundle (Ghostty / Warp / WezTerm / Kitty / Alacritty / fallback)
+    if term_hint in TERMINAL_BUNDLE_IDS:
+        ok_act, msg_act = _run_open(["/usr/bin/open", "-b", TERMINAL_BUNDLE_IDS[term_hint]])
+        return {
+            "ok": ok_act,
+            "action": "cli_activate_terminal",
+            "target": tty_path,
+            "message": f"已唤起 {term_hint}（目标终端 {tty_path}）"
+            if ok_act
+            else msg_act,
+        }
+
+    # 5. Last resort: activate whichever known terminal app is currently running
+    activated = _activate_terminal_host_for_tty()
+    if activated:
+        return {
+            "ok": True,
+            "action": "cli_activate_terminal",
+            "target": tty_path,
+            "message": f"已唤起 {activated}（目标终端 {tty_path}）",
+        }
+
+    ok_def, msg_def = _run_open(["/usr/bin/open", "-b", TERMINAL_BUNDLE_IDS["Terminal"]])
+    return {
+        "ok": ok_def,
+        "action": "cli_activate_terminal",
+        "target": tty_path,
+        "message": f"已唤起 Terminal（目标终端 {tty_path}）" if ok_def else msg_def,
+    }
+
+
 LauncherFn = Callable[[str, str, str], dict[str, Any]]
 
 _TOOL_LAUNCHERS: dict[str, LauncherFn] = {
@@ -705,6 +1045,16 @@ def open_verified_session_locally(
             "target": external_url,
         }
 
+    if str(session.get("runtime_kind") or "") == "cli":
+        return open_cli_terminal_session(
+            session_id=session_id,
+            cwd=cwd,
+            title=title,
+            cli_tty=str(session.get("cli_tty") or ""),
+            cli_pid=session.get("cli_pid"),
+            cli_terminal=str(session.get("cli_terminal") or ""),
+        )
+
     if tool == "antigravity":
         return _open_antigravity(
             session_id, cwd, title, defer_native_ui=defer_native_ui
@@ -716,10 +1066,63 @@ def open_verified_session_locally(
     return handler(session_id, cwd, title)
 
 
+def open_tool_app_locally(tool: str) -> dict[str, Any]:
+    """Open or bring to front an approved local AI coding desktop application."""
+    cleaned = str(tool or "").strip()
+    if cleaned not in VALID_INDEXABLE_TOOL_IDS:
+        return {
+            "ok": False,
+            "message": f"不支持直接唤起该工具: {cleaned or '(空)'}",
+            "action": "blocked",
+        }
+    label = get_tool_label(cleaned)
+
+    if cleaned == "claude-magpie":
+        launcher_app = os.path.expanduser("~/Applications/Claude Magpie.app")
+        if not os.path.isdir(launcher_app):
+            launcher_app = "/Applications/Claude Magpie.app"
+        if os.path.isdir(launcher_app):
+            ok, msg = _run_open(["/usr/bin/open", "-a", launcher_app])
+            return {
+                "ok": ok,
+                "message": f"已打开 {label}" if ok else msg,
+                "action": "open_app",
+                "target": launcher_app,
+            }
+        return {"ok": False, "message": "未找到 Claude Magpie.app", "action": "error"}
+
+    if cleaned == "antigravity":
+        ok, msg, _ = _wake_antigravity_via_focus()
+        return {
+            "ok": ok,
+            "message": f"已打开 {label}" if ok else msg,
+            "action": "open_app",
+            "target": ANTIGRAVITY_FOCUS_URL,
+        }
+
+    bundle = _bundle_id(cleaned)
+    if bundle:
+        ok, msg = _run_open(["/usr/bin/open", "-b", bundle])
+        if not ok and cleaned == "cursor" and os.path.isdir("/Applications/Cursor.app"):
+            ok, msg = _run_open(["/usr/bin/open", "-a", "/Applications/Cursor.app"])
+        return {
+            "ok": ok,
+            "message": f"已打开 {label}" if ok else msg,
+            "action": "open_app",
+            "target": bundle,
+        }
+
+    return {"ok": False, "message": f"未配置 {label} 的启动入口", "action": "none"}
+
+
 __all__ = [
     "APPROVED_DEEP_LINK_SCHEMES",
     "SAFE_SESSION_ID_RE",
+    "SAFE_TTY_RE",
+    "TERMINAL_BUNDLE_IDS",
     "build_native_deep_link",
     "copy_to_clipboard",
+    "open_cli_terminal_session",
+    "open_tool_app_locally",
     "open_verified_session_locally",
 ]

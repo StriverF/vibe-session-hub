@@ -126,7 +126,26 @@ const DEFAULT_TOOL_CATALOG = {
   ],
 };
 
+export const DEFAULT_WORKBENCH_TOOLS = [
+  "claude-magpie",
+  "claude-desktop",
+  "codex",
+  "cursor",
+  "antigravity",
+];
+
+function loadCollapsedMachines() {
+  try {
+    const raw = localStorage.getItem("vibe_hub_wb_collapsed_machines");
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
 export const state = {
+  activeTab: "workbench",
   query: "",
   tools: [],
   machineId: "",
@@ -134,6 +153,26 @@ export const state = {
   facets: null,
   toolCatalog: DEFAULT_TOOL_CATALOG,
   disabledIndexTools: [],
+  workbenchTools: [...DEFAULT_WORKBENCH_TOOLS],
+  workbench: {
+    snapshot: null,
+    statusFilter: "all",
+    selectedUid: "",
+    collapsedMachines: loadCollapsedMachines(),
+    expandedSubagents: {},
+    sseConnected: false,
+    loading: true,
+    scrollTop: 0,
+  },
+  lan: {
+    status: null,
+    discovered: [],
+    discovering: false,
+    pairing: false,
+    savingConfig: false,
+  },
+  searchScrollTop: 0,
+  searchSummaryText: "正在读取索引…",
   syncConfig: {
     auto_sync_enabled: true,
     interval_sec: 90,
@@ -199,6 +238,24 @@ export function canOpenRemoteDirectly(item) {
 }
 
 export const els = {
+  tabWorkbenchBtn: document.getElementById("tabWorkbenchBtn"),
+  tabWorkbenchBadge: document.getElementById("tabWorkbenchBadge"),
+  tabSearchBtn: document.getElementById("tabSearchBtn"),
+  workbenchView: document.getElementById("workbenchView"),
+  searchView: document.getElementById("searchView"),
+  workbenchStatusFilters: document.getElementById("workbenchStatusFilters"),
+  workbenchSyncChip: document.getElementById("workbenchSyncChip"),
+  workbenchSyncLabel: document.getElementById("workbenchSyncLabel"),
+  openWorkbenchToolsBtn: document.getElementById("openWorkbenchToolsBtn"),
+  refreshWorkbenchBtn: document.getElementById("refreshWorkbenchBtn"),
+  workbenchList: document.getElementById("workbenchList"),
+  workbenchDetailPane: document.getElementById("workbenchDetailPane"),
+  workbenchToolsModal: document.getElementById("workbenchToolsModal"),
+  closeWorkbenchToolsModalBtn: document.getElementById("closeWorkbenchToolsModalBtn"),
+  doneWorkbenchToolsModalBtn: document.getElementById("doneWorkbenchToolsModalBtn"),
+  resetWorkbenchToolsBtn: document.getElementById("resetWorkbenchToolsBtn"),
+  workbenchToolsCount: document.getElementById("workbenchToolsCount"),
+  workbenchToolsGrid: document.getElementById("workbenchToolsGrid"),
   updateControl: document.getElementById("updateControl"),
   updateModal: document.getElementById("updateModal"),
   updateModalSubtitle: document.getElementById("updateModalSubtitle"),
@@ -229,8 +286,30 @@ export const els = {
   doneSettingsModalBtn: document.getElementById("doneSettingsModalBtn"),
   settingsTabs: document.getElementById("settingsTabs"),
   settingsIndexTabDot: document.getElementById("settingsIndexTabDot"),
+  settingsLanTabDot: document.getElementById("settingsLanTabDot"),
   settingsPanelIndex: document.getElementById("settingsPanelIndex"),
+  settingsPanelLan: document.getElementById("settingsPanelLan"),
   settingsPanelTheme: document.getElementById("settingsPanelTheme"),
+  lanLocalOnlyBanner: document.getElementById("lanLocalOnlyBanner"),
+  lanRunStatusBadge: document.getElementById("lanRunStatusBadge"),
+  lanEnableToggle: document.getElementById("lanEnableToggle"),
+  lanPortInput: document.getElementById("lanPortInput"),
+  lanSavePortBtn: document.getElementById("lanSavePortBtn"),
+  lanLocalAddrList: document.getElementById("lanLocalAddrList"),
+  lanCodeDisplay: document.getElementById("lanCodeDisplay"),
+  lanCodeDigits: document.getElementById("lanCodeDigits"),
+  lanCodeCountdown: document.getElementById("lanCodeCountdown"),
+  lanGenCodeBtn: document.getElementById("lanGenCodeBtn"),
+  lanDiscoverBtn: document.getElementById("lanDiscoverBtn"),
+  lanDiscoveredList: document.getElementById("lanDiscoveredList"),
+  lanPairForm: document.getElementById("lanPairForm"),
+  lanPairHost: document.getElementById("lanPairHost"),
+  lanPairPort: document.getElementById("lanPairPort"),
+  lanPairCode: document.getElementById("lanPairCode"),
+  lanPairSubmitBtn: document.getElementById("lanPairSubmitBtn"),
+  lanPeersCount: document.getElementById("lanPeersCount"),
+  lanRefreshStatusBtn: document.getElementById("lanRefreshStatusBtn"),
+  lanPeersList: document.getElementById("lanPeersList"),
   settingsCurrentThemeName: document.getElementById("settingsCurrentThemeName"),
   settingsSyncVisual: document.getElementById("settingsSyncVisual"),
   settingsAutoSyncBadge: document.getElementById("settingsAutoSyncBadge"),

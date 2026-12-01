@@ -14,6 +14,7 @@ from .base import (
     FileParseCache,
     build_session_record,
     clean_text,
+    connect_sqlite_ro,
     extract_prs_from_raw,
     merge_prs,
     parse_iso_to_ms,
@@ -60,7 +61,7 @@ def collect_antigravity_sessions(
             continue
         con: sqlite3.Connection | None = None
         try:
-            con = sqlite3.connect(f"file:{quote(str(db_path))}?immutable=1", uri=True)
+            con = connect_sqlite_ro(db_path)
             con.row_factory = sqlite3.Row
             rows = con.execute(
                 """

@@ -28,13 +28,17 @@ from .config import (
     update_machine_name,
     update_preferences,
 )
+from .dev_reload import DevReloader
 from .device_icons import ALLOWED_DEVICE_ICON_TYPES, get_device_icon_png
+from .lan_peer import LanPeerManager
 from .launcher import (
     APPROVED_DEEP_LINK_SCHEMES,
     build_native_deep_link,
     copy_to_clipboard,
+    open_tool_app_locally,
     open_verified_session_locally,
 )
+from .live_monitor import LIVE_POLL_INTERVAL_SEC, LiveMonitor
 from .storage import SessionHubStore
 from .tool_registry import export_client_tool_catalog
 from .updater import UpdateChecker
@@ -239,7 +243,7 @@ def _render_jump_html(
 
 
 class HubHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer carrying an injected SessionHubStore instance."""
+    """ThreadingHTTPServer carrying an injected SessionHubStore, LiveMonitor, and LanPeerManager."""
 
     request_queue_size = 64
 
@@ -249,9 +253,31 @@ class HubHTTPServer(ThreadingHTTPServer):
         handler_class: type[BaseHTTPRequestHandler],
         store: SessionHubStore,
         updater: UpdateChecker | None = None,
+        live_monitor: LiveMonitor | None = None,
+        lan_peer_manager: LanPeerManager | None = None,
+        dev_reloader: DevReloader | None = None,
     ) -> None:
         self.store = store
         self.updater = updater or UpdateChecker(backend_root=BACKEND_ROOT)
+        self.live_monitor = live_monitor or LiveMonitor(
+            paths=store.paths,
+            local_only=store.local_only,
+            known_machines_provider=lambda: store.get_facets().get("machines", []),
+        )
+        self.lan_peer_manager = lan_peer_manager or LanPeerManager(
+            paths=store.paths,
+            local_only=store.local_only,
+            live_monitor=self.live_monitor,
+            store=store,
+        )
+        self.lan_peer_manager.attach_runtime(
+            live_monitor=self.live_monitor, store=store
+        )
+        self.live_monitor.set_lan_peer_hooks(
+            remote_shards_provider=self.lan_peer_manager.get_remote_peer_shards,
+            ack_broadcaster=self.lan_peer_manager.broadcast_ack,
+        )
+        self.dev_reloader = dev_reloader
         self._shutdown_requested = threading.Event()
         super().__init__(server_address, handler_class)
 
@@ -260,12 +286,36 @@ class HubHTTPServer(ThreadingHTTPServer):
         if self._shutdown_requested.is_set():
             return
         self._shutdown_requested.set()
+        self.live_monitor.wake_all_waiters()
+        if self.dev_reloader is not None:
+            try:
+                self.dev_reloader.stop()
+            except Exception:
+                pass
+        try:
+            self.lan_peer_manager.stop()
+        except Exception:
+            pass
         if delay_sec > 0:
             timer = threading.Timer(delay_sec, self.shutdown)
             timer.daemon = True
             timer.start()
         else:
             threading.Thread(target=self.shutdown, daemon=True).start()
+
+    def server_close(self) -> None:
+        self._shutdown_requested.set()
+        self.live_monitor.wake_all_waiters()
+        if self.dev_reloader is not None:
+            try:
+                self.dev_reloader.stop()
+            except Exception:
+                pass
+        try:
+            self.lan_peer_manager.stop()
+        except Exception:
+            pass
+        super().server_close()
 
 
 class HubRequestHandler(BaseHTTPRequestHandler):
@@ -286,6 +336,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return injected
         return UpdateChecker(backend_root=BACKEND_ROOT)
 
+    def _get_live_monitor(self) -> LiveMonitor:
+        injected = getattr(self.server, "live_monitor", None)
+        if injected is not None:
+            return injected
+        store = self._get_store()
+        return LiveMonitor(paths=store.paths, local_only=store.local_only)
+
+    def _get_lan_peer_manager(self) -> LanPeerManager:
+        injected = getattr(self.server, "lan_peer_manager", None)
+        if injected is not None:
+            return injected
+        store = self._get_store()
+        return LanPeerManager(paths=store.paths, local_only=store.local_only)
+
     def _get_machine_info(self) -> dict[str, Any]:
         store = self._get_store()
         if getattr(store, "_has_explicit_paths", False):
@@ -298,7 +362,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return update_machine_name(new_name, machine_file=store.paths.machine_file)
         return update_machine_name(new_name)
 
-    def _get_preferences(self) -> dict[str, str]:
+    def _get_preferences(self) -> dict[str, Any]:
         store = self._get_store()
         if getattr(store, "_has_explicit_paths", False):
             return get_preferences(preferences_file=store.paths.preferences_file)
@@ -308,16 +372,26 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         self,
         theme: str | None = None,
         disabled_index_tools: list[str] | None = None,
+        workbench_tools: list[str] | None = None,
+        notify_on_waiting: bool | None = None,
+        notify_on_finished: bool | None = None,
     ) -> dict[str, Any]:
         store = self._get_store()
         if getattr(store, "_has_explicit_paths", False):
             return update_preferences(
                 theme=theme,
                 disabled_index_tools=disabled_index_tools,
+                workbench_tools=workbench_tools,
+                notify_on_waiting=notify_on_waiting,
+                notify_on_finished=notify_on_finished,
                 preferences_file=store.paths.preferences_file,
             )
         return update_preferences(
-            theme=theme, disabled_index_tools=disabled_index_tools
+            theme=theme,
+            disabled_index_tools=disabled_index_tools,
+            workbench_tools=workbench_tools,
+            notify_on_waiting=notify_on_waiting,
+            notify_on_finished=notify_on_finished,
         )
 
     @staticmethod
@@ -334,6 +408,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         addr = getattr(self.server, "server_address", (DEFAULT_HOST, DEFAULT_PORT))
         host = str(addr[0] or DEFAULT_HOST) if isinstance(addr, tuple) and addr else DEFAULT_HOST
         port = int(getattr(self.server, "server_port", DEFAULT_PORT) or DEFAULT_PORT)
+        dev_reloader = getattr(self.server, "dev_reloader", None)
         return {
             "host": host,
             "port": port,
@@ -342,6 +417,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "build_id": __build_id__,
             "backend_root": str(BACKEND_ROOT),
             "pid": os.getpid(),
+            "dev_mode": dev_reloader is not None,
+            "boot_id": dev_reloader.boot_id if dev_reloader is not None else "",
         }
 
     def _build_health_payload(self) -> dict[str, Any]:
@@ -354,6 +431,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "build_id": __build_id__,
             "backend_root": server_info["backend_root"],
             "port": server_info["port"],
+            "dev_mode": server_info["dev_mode"],
+            "boot_id": server_info["boot_id"],
             "server": server_info,
             "machine": self._get_machine_info(),
             **health,
@@ -540,7 +619,119 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(res)
             return
 
+        if path == "/api/live/snapshot":
+            live = self._get_live_monitor()
+            force_refresh = (qs.get("refresh") or ["0"])[0] == "1"
+            snap = live.get_snapshot(max_age_sec=0.0 if force_refresh else 1.0)
+            self._send_json(snap)
+            return
+
+        if path == "/api/live/stream":
+            self._handle_live_stream()
+            return
+
+        if path == "/api/lan/status":
+            self._send_json(self._get_lan_peer_manager().get_status())
+            return
+
+        if path == "/api/lan/discover":
+            peers = self._get_lan_peer_manager().discover_peers()
+            self._send_json({"ok": True, "discovered": peers})
+            return
+
+        if path == "/api/dev/events":
+            self._handle_dev_events()
+            return
+
         self._send_json({"ok": False, "error": "Not Found"}, status=404)
+
+    def _handle_dev_events(self) -> None:
+        dev_reloader: DevReloader | None = getattr(self.server, "dev_reloader", None)
+        if dev_reloader is None:
+            self._send_json({"ok": False, "error": "Not Found"}, status=404)
+            return
+
+        self.close_connection = True
+        stop_event = getattr(self.server, "_shutdown_requested", None)
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            hello = dev_reloader.get_latest_event()
+            last_rev = int(hello.get("revision") or 0)
+            hello_payload = json.dumps(
+                {"boot_id": dev_reloader.boot_id, "revision": last_rev},
+                ensure_ascii=False,
+            )
+            self.wfile.write(f"event: hello\ndata: {hello_payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+            while stop_event is None or not stop_event.is_set():
+                ev = dev_reloader.wait_for_event(
+                    last_rev, timeout_sec=15.0, stop_event=stop_event
+                )
+                if ev is not None:
+                    last_rev = int(ev.get("revision") or last_rev)
+                    payload = json.dumps(ev, ensure_ascii=False)
+                    self.wfile.write(
+                        f"event: change\nid: {last_rev}\ndata: {payload}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    if ev.get("kind") == "backend_restarting":
+                        break
+                elif stop_event is not None and stop_event.is_set():
+                    break
+                else:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+    def _handle_live_stream(self) -> None:
+        self.close_connection = True
+        live = self._get_live_monitor()
+        stop_event = getattr(self.server, "_shutdown_requested", None)
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        def _write_snapshot_event(snap: dict[str, Any]) -> None:
+            rev = int(snap.get("revision") or 0)
+            payload = json.dumps(snap, ensure_ascii=False)
+            chunk = f"event: snapshot\nid: {rev}\ndata: {payload}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        try:
+            initial = live.get_snapshot(max_age_sec=2.0)
+            last_rev = int(initial.get("revision") or 0)
+            _write_snapshot_event(initial)
+
+            while stop_event is None or not stop_event.is_set():
+                nxt = live.wait_for_revision(
+                    last_rev, timeout_sec=15.0, stop_event=stop_event
+                )
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if nxt is not None:
+                    last_rev = int(nxt.get("revision") or last_rev)
+                    _write_snapshot_event(nxt)
+                else:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
 
     def _handle_jump(self, qs: dict[str, list[str]]) -> None:
         store = self._get_store()
@@ -638,13 +829,20 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 skip_icloud=skip_icloud,
                 bridge_synced=bridge_synced,
             )
+            try:
+                self._get_live_monitor().refresh(sync_icloud=not skip_icloud)
+            except Exception as exc:
+                logger.debug("Post-sync live refresh skipped: %s", exc)
             self._send_json(res)
             return
 
         if path == "/api/open":
             uid = str(body.get("uid") or "").strip()
             defer_native_ui = bool(body.get("defer_native_ui", False))
+            live = self._get_live_monitor()
             session = store.get_session_by_uid(uid) if uid else None
+            if session is None and uid:
+                session = live.get_session_by_uid(uid)
             if session is None:
                 self._send_json(
                     {"ok": False, "message": "拒绝打开：未在已验证的索引会话中找到该记录"},
@@ -654,7 +852,83 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             res = open_verified_session_locally(
                 session, defer_native_ui=defer_native_ui
             )
+            if res.get("ok"):
+                try:
+                    live.ack_read(uid, updated_at=int(session.get("updated_at") or 0))
+                except Exception as exc:
+                    logger.debug("Optimistic read ack after open skipped: %s", exc)
             self._send_json(res)
+            return
+
+        if path == "/api/live/done":
+            uid = str(body.get("uid") or "").strip()
+            if not uid:
+                self._send_json({"ok": False, "error": "uid is required"}, status=400)
+                return
+            updated_at = int(body.get("updated_at") or 0)
+            undo = bool(body.get("undo", False))
+            snap = self._get_live_monitor().mark_done(
+                uid, updated_at=updated_at, undo=undo
+            )
+            self._send_json({"ok": True, "snapshot": snap})
+            return
+
+        if path == "/api/live/ack":
+            uid = str(body.get("uid") or "").strip()
+            if not uid:
+                self._send_json({"ok": False, "error": "uid is required"}, status=400)
+                return
+            updated_at = int(body.get("updated_at") or 0)
+            snap = self._get_live_monitor().ack_read(uid, updated_at=updated_at)
+            self._send_json({"ok": True, "snapshot": snap})
+            return
+
+        if path == "/api/live/open-tool":
+            tool = str(body.get("tool") or "").strip()
+            res = open_tool_app_locally(tool)
+            status = 400 if res.get("action") == "blocked" else 200
+            self._send_json(res, status=status)
+            return
+
+        if path == "/api/lan/config":
+            enabled = body.get("enabled") if "enabled" in body else None
+            if enabled is not None and not isinstance(enabled, bool):
+                self._send_json({"ok": False, "error": "enabled must be a boolean"}, status=400)
+                return
+            port = body.get("port") if "port" in body else None
+            res = self._get_lan_peer_manager().set_config(enabled=enabled, port=port)
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/lan/pairing-code":
+            res = self._get_lan_peer_manager().generate_pairing_code()
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/lan/pair":
+            res = self._get_lan_peer_manager().pair_with(
+                host=str(body.get("host") or ""),
+                port=body.get("port"),
+                code=str(body.get("code") or ""),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/lan/unpair":
+            res = self._get_lan_peer_manager().unpair(
+                str(body.get("machine_id") or "")
+            )
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        if path == "/api/lan/remote-open":
+            res = self._get_lan_peer_manager().remote_open(
+                machine_id=str(body.get("machine_id") or ""),
+                uid=str(body.get("uid") or ""),
+                tool=str(body.get("tool") or ""),
+                action=str(body.get("action") or "open_session"),
+            )
+            self._send_json(res, status=200 if res.get("ok") else 502)
             return
 
         if path == "/api/manual-link":
@@ -666,6 +940,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             new_name = str(body.get("machine_name") or "").strip()
             info = self._update_machine_name(new_name)
             store.sync_now(force_local=True)
+            try:
+                self._get_live_monitor().refresh(sync_icloud=True, force_icloud=True)
+            except Exception as exc:
+                logger.debug("Post-rename live refresh skipped: %s", exc)
             self._send_json({"ok": True, "machine": info})
             return
 
@@ -681,6 +959,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if "disabled_index_tools" in body
                 else None
             )
+            workbench_tools = (
+                body.get("workbench_tools") if "workbench_tools" in body else None
+            )
+            notify_on_waiting = (
+                body.get("notify_on_waiting") if "notify_on_waiting" in body else None
+            )
+            notify_on_finished = (
+                body.get("notify_on_finished") if "notify_on_finished" in body else None
+            )
             if disabled_index_tools is not None and not isinstance(
                 disabled_index_tools, list
             ):
@@ -689,9 +976,40 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     status=400,
                 )
                 return
+            if workbench_tools is not None and not isinstance(workbench_tools, list):
+                self._send_json(
+                    {"ok": False, "error": "workbench_tools must be a list"},
+                    status=400,
+                )
+                return
+            if notify_on_waiting is not None and not isinstance(
+                notify_on_waiting, bool
+            ):
+                self._send_json(
+                    {"ok": False, "error": "notify_on_waiting must be a boolean"},
+                    status=400,
+                )
+                return
+            if notify_on_finished is not None and not isinstance(
+                notify_on_finished, bool
+            ):
+                self._send_json(
+                    {"ok": False, "error": "notify_on_finished must be a boolean"},
+                    status=400,
+                )
+                return
             prefs = self._update_preferences(
-                theme=theme, disabled_index_tools=disabled_index_tools
+                theme=theme,
+                disabled_index_tools=disabled_index_tools,
+                workbench_tools=workbench_tools,
+                notify_on_waiting=notify_on_waiting,
+                notify_on_finished=notify_on_finished,
             )
+            if workbench_tools is not None or disabled_index_tools is not None:
+                try:
+                    self._get_live_monitor().notify_preferences_changed()
+                except Exception as exc:
+                    logger.debug("Live preference refresh skipped: %s", exc)
             self._send_json({"ok": True, "preferences": prefs})
             return
 
@@ -721,9 +1039,20 @@ def create_http_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     updater: UpdateChecker | None = None,
+    live_monitor: LiveMonitor | None = None,
+    lan_peer_manager: LanPeerManager | None = None,
+    dev_reloader: DevReloader | None = None,
 ) -> HubHTTPServer:
     """Create a ThreadingHTTPServer bound to the given SessionHubStore without global state."""
-    return HubHTTPServer((host, port), HubRequestHandler, store=store, updater=updater)
+    return HubHTTPServer(
+        (host, port),
+        HubRequestHandler,
+        store=store,
+        updater=updater,
+        live_monitor=live_monitor,
+        lan_peer_manager=lan_peer_manager,
+        dev_reloader=dev_reloader,
+    )
 
 
 def _background_sync_loop(
@@ -737,12 +1066,26 @@ def _background_sync_loop(
         time.sleep(interval_sec)
 
 
+def _background_live_loop(
+    live_monitor: LiveMonitor,
+    stop_event: threading.Event,
+    interval_sec: float = LIVE_POLL_INTERVAL_SEC,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            live_monitor.refresh(sync_icloud=True)
+        except Exception as exc:
+            logger.debug("Background live monitor iteration failed: %s", exc)
+        stop_event.wait(interval_sec)
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Vibe Session Hub local server")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--open", dest="open_browser", action="store_true")
     parser.add_argument("--sync-once", dest="sync_only", action="store_true")
     parser.add_argument("--local-only", dest="local_only", action="store_true")
+    parser.add_argument("--dev", dest="dev_mode", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--cwd", type=str, default="", help=argparse.SUPPRESS)
     args, _ = parser.parse_known_args(argv)
@@ -774,9 +1117,15 @@ def _raise_nofile_soft_limit(min_soft: int = 4096) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = _parse_args(argv if argv is not None else sys.argv[1:])
+    raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    args = _parse_args(raw_argv)
     configure_logging(verbose=args.verbose)
     _raise_nofile_soft_limit()
+
+    dev_mode = bool(
+        args.dev_mode
+        or str(os.environ.get("VIBE_HUB_DEV", "")).strip().lower() in ("1", "true", "yes")
+    )
 
     store = SessionHubStore(local_only=args.local_only)
     info = store.sync_now(force_local=True)
@@ -797,7 +1146,45 @@ def main(argv: list[str] | None = None) -> None:
     )
     bg.start()
 
-    server = create_http_server(store, host=DEFAULT_HOST, port=listen_port)
+    should_reexec = threading.Event()
+    server_ref: list[HubHTTPServer] = []
+    dev_reloader: DevReloader | None = None
+    if dev_mode:
+        def _on_backend_change(_paths: list[str]) -> None:
+            should_reexec.set()
+            if server_ref:
+                server_ref[0].request_shutdown(delay_sec=0.15)
+
+        dev_reloader = DevReloader(
+            static_dir=STATIC_DIR,
+            python_dir=BACKEND_ROOT / "hub",
+            on_backend_change=_on_backend_change,
+        )
+
+    server = create_http_server(
+        store,
+        host=DEFAULT_HOST,
+        port=listen_port,
+        dev_reloader=dev_reloader,
+    )
+    server_ref.append(server)
+    if dev_reloader is not None:
+        dev_reloader.start()
+    try:
+        server.live_monitor.refresh(sync_icloud=True, force_icloud=True)
+    except Exception as exc:
+        logger.debug("Initial live snapshot warm-up failed: %s", exc)
+    try:
+        server.lan_peer_manager.start_if_enabled()
+    except Exception as exc:
+        logger.warning("LAN peer startup failed: %s", exc)
+
+    live_bg = threading.Thread(
+        target=_background_live_loop,
+        args=(server.live_monitor, server._shutdown_requested, LIVE_POLL_INTERVAL_SEC),
+        daemon=True,
+    )
+    live_bg.start()
 
     def _handle_sigterm(signum: int, _frame: Any) -> None:
         logger.info("Received signal %s; shutting down Vibe Session Hub", signum)
@@ -807,19 +1194,28 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
     url = f"http://{DEFAULT_HOST}:{server.server_port}"
+    dev_tag = " [DEV hot-reload]" if dev_mode else ""
     print(
-        f"Vibe Session Hub v{__version__} listening on {url} ({info['total_sessions']} sessions indexed)",
+        f"Vibe Session Hub v{__version__}{dev_tag} listening on {url} ({info['total_sessions']} sessions indexed)",
         flush=True,
     )
-    if args.open_browser:
+    if args.open_browser and os.environ.get("VIBE_HUB_REEXEC") != "1":
         webbrowser.open(url)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
+        if dev_reloader is not None:
+            dev_reloader.stop()
         server.server_close()
         store.close()
+
+    if should_reexec.is_set():
+        os.environ["VIBE_HUB_REEXEC"] = "1"
+        reexec_args = [sys.executable, "-B", "-m", "hub.server", *raw_argv]
+        logger.info("[DEV] Re-executing backend in place: %s", reexec_args)
+        os.execv(sys.executable, reexec_args)
 
 
 if __name__ == "__main__":

@@ -16,9 +16,12 @@ import {
 import {
   bindSettingsEvents,
   closeSettingsModal,
+  openSettingsModal,
   renderSettingsModal,
   syncPersistedDisabledToolsFromServer,
 } from "./settings.js";
+import { bindLanPeerEvents, loadLanStatus } from "./lan_peer.js";
+import { consumeSavedDevActiveTab, initDevHotReload } from "./dev_reload.js";
 import { els, state, updateToolCatalog } from "./state.js";
 import {
   applyThemeLocally,
@@ -34,6 +37,64 @@ import {
 } from "./updater.js";
 import { getDeviceTypeLabel, renderDeviceIcon } from "./device-icons.js";
 import { buildCrossMacJumpUrl, showToast } from "./utils.js";
+import {
+  bindWorkbenchEvents,
+  closeWorkbenchToolsModal,
+  getWorkbenchTopbarSummaryText,
+  initWorkbench,
+  moveWorkbenchSelection,
+  openSelectedWorkbenchSession,
+  refreshWorkbenchNow,
+} from "./workbench.js";
+
+function switchTab(nextTab, { focusSearch = false } = {}) {
+  const target = nextTab === "search" ? "search" : "workbench";
+  const prev = state.activeTab;
+
+  if (prev === "search" && els.resultsList) {
+    state.searchScrollTop = els.resultsList.scrollTop;
+  } else if (prev === "workbench" && els.workbenchList) {
+    state.workbench.scrollTop = els.workbenchList.scrollTop;
+  }
+
+  state.activeTab = target;
+  const isWorkbench = target === "workbench";
+
+  if (els.tabWorkbenchBtn) {
+    els.tabWorkbenchBtn.classList.toggle("active", isWorkbench);
+    els.tabWorkbenchBtn.setAttribute("aria-selected", isWorkbench ? "true" : "false");
+  }
+  if (els.tabSearchBtn) {
+    els.tabSearchBtn.classList.toggle("active", !isWorkbench);
+    els.tabSearchBtn.setAttribute("aria-selected", !isWorkbench ? "true" : "false");
+  }
+  if (els.workbenchView) {
+    els.workbenchView.classList.toggle("hidden", !isWorkbench);
+  }
+  if (els.searchView) {
+    els.searchView.classList.toggle("hidden", isWorkbench);
+  }
+
+  if (els.syncMeta) {
+    els.syncMeta.textContent = isWorkbench
+      ? getWorkbenchTopbarSummaryText()
+      : state.searchSummaryText;
+  }
+
+  if (isWorkbench) {
+    if (els.workbenchList && typeof state.workbench.scrollTop === "number") {
+      els.workbenchList.scrollTop = state.workbench.scrollTop;
+    }
+  } else {
+    if (els.resultsList && typeof state.searchScrollTop === "number") {
+      els.resultsList.scrollTop = state.searchScrollTop;
+    }
+    if (focusSearch && els.searchInput) {
+      els.searchInput.focus();
+      els.searchInput.select();
+    }
+  }
+}
 
 async function loadFacets() {
   const data = await fetchFacets();
@@ -55,6 +116,9 @@ async function loadFacets() {
   if (Array.isArray(data.preferences?.disabled_index_tools)) {
     syncPersistedDisabledToolsFromServer(data.preferences.disabled_index_tools);
   }
+  if (Array.isArray(data.preferences?.workbench_tools)) {
+    state.workbenchTools = [...data.preferences.workbench_tools];
+  }
   if (data.sync_config && typeof data.sync_config === "object") {
     state.syncConfig = {
       ...(state.syncConfig || {}),
@@ -66,7 +130,9 @@ async function loadFacets() {
     state.tools = state.tools.filter((toolId) => availableTools.has(toolId));
   }
   const curMachine = data.current_machine || {};
-  els.currentMachineName.textContent = `${curMachine.machine_name} (本机)`;
+  if (els.currentMachineName) {
+    els.currentMachineName.textContent = curMachine.machine_name || "本机";
+  }
   if (els.currentMachineIcon) {
     els.currentMachineIcon.innerHTML = renderDeviceIcon(
       curMachine.machine_type,
@@ -111,7 +177,10 @@ async function runSearch(remotePr = false) {
   state.resolvedPr = data.resolved_pr || null;
   state.selectedIndex = state.items.length ? 0 : -1;
 
-  els.syncMeta.textContent = `共匹配 ${state.items.length} 条 · ${data.elapsed_ms}ms`;
+  state.searchSummaryText = `共匹配 ${state.items.length} 条 · ${data.elapsed_ms}ms`;
+  if (state.activeTab === "search") {
+    els.syncMeta.textContent = state.searchSummaryText;
+  }
   renderPrBanner(() => runSearch(true));
   renderList();
   renderSelectedDetail();
@@ -160,6 +229,26 @@ function closeLinkModal() {
 
 function bindEvents() {
   bindUpdaterEvents();
+
+  if (els.tabWorkbenchBtn) {
+    els.tabWorkbenchBtn.addEventListener("click", () => switchTab("workbench"));
+  }
+  if (els.tabSearchBtn) {
+    els.tabSearchBtn.addEventListener("click", () => switchTab("search"));
+  }
+
+  bindWorkbenchEvents({
+    onOpenSession: triggerOpenSession,
+    onOpenLinkModal: openLinkModal,
+    onSwitchToSearch: () => switchTab("search", { focusSearch: true }),
+    onOpenLanSettings: () => openSettingsModal("lan"),
+  });
+
+  bindLanPeerEvents({
+    onLanChanged: async () => {
+      await refreshWorkbenchNow({ silent: true });
+    },
+  });
 
   if (els.themeGrid) {
     els.themeGrid.addEventListener("click", (e) => {
@@ -232,26 +321,38 @@ function bindEvents() {
     onAfterSync: async () => {
       await loadFacets();
       await runSearch(false);
+      await refreshWorkbenchNow({ silent: true });
     },
     onRefreshFacets: async () => {
       await loadFacets();
     },
+    onOpenLanTab: async () => {
+      await loadLanStatus({ silent: true });
+    },
   });
 
-  els.machineBadgeBtn.addEventListener("click", async () => {
-    const current = state.facets?.current_machine?.machine_name || "";
-    const next = window.prompt(
-      "设置当前电脑的易读名称（例如 MacBook Pro 或 Mac Studio）：",
-      current
-    );
-    if (!next || !next.trim() || next.trim() === current) return;
-    await updateMachineName(next.trim());
-    await loadFacets();
-    await runSearch(false);
-    showToast(`已将当前设备名称更新为「${next.trim()}」`);
-  });
+  if (els.machineBadgeBtn) {
+    els.machineBadgeBtn.addEventListener("click", async () => {
+      const current = state.facets?.current_machine?.machine_name || "";
+      const next = window.prompt(
+        "设置当前电脑的易读名称（例如 MacBook Pro 或 Mac Studio）：",
+        current
+      );
+      if (!next || !next.trim() || next.trim() === current) return;
+      await updateMachineName(next.trim());
+      await loadFacets();
+      await runSearch(false);
+      await refreshWorkbenchNow({ silent: true });
+      showToast(`已将当前设备名称更新为「${next.trim()}」`);
+    });
+  }
 
-  els.openLinkModalBtn.addEventListener("click", () => openLinkModal(null));
+  if (els.openLinkModalBtn) {
+    els.openLinkModalBtn.addEventListener("click", () => {
+      closeSettingsModal();
+      openLinkModal(null);
+    });
+  }
   els.closeModalBtn.addEventListener("click", closeLinkModal);
   els.cancelModalBtn.addEventListener("click", closeLinkModal);
   els.linkModal.addEventListener("click", (e) => {
@@ -278,10 +379,26 @@ function bindEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "1") {
+      e.preventDefault();
+      switchTab("workbench");
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === "2") {
+      e.preventDefault();
+      switchTab("search");
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      els.searchInput.focus();
-      els.searchInput.select();
+      switchTab("search", { focusSearch: true });
+      return;
+    }
+    if (
+      els.workbenchToolsModal &&
+      !els.workbenchToolsModal.classList.contains("hidden")
+    ) {
+      if (e.key === "Escape") closeWorkbenchToolsModal();
       return;
     }
     if (els.settingsModal && !els.settingsModal.classList.contains("hidden")) {
@@ -296,6 +413,23 @@ function bindEvents() {
       if (e.key === "Escape") closeLinkModal();
       return;
     }
+
+    if (state.activeTab === "workbench") {
+      const tag = document.activeElement?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        moveWorkbenchSelection(1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        moveWorkbenchSelection(-1);
+      } else if (e.key === "Enter" && tag !== "button" && tag !== "a") {
+        e.preventDefault();
+        openSelectedWorkbenchSession();
+      }
+      return;
+    }
+
     if (
       e.key === "Escape" &&
       document.activeElement === els.searchInput &&
@@ -426,9 +560,15 @@ async function init() {
   renderManualLinkToolOptions();
   bindEvents();
   initUpdater();
-  await loadFacets();
+  const restoredTab = consumeSavedDevActiveTab();
+  switchTab(restoredTab || "workbench");
+  await Promise.all([loadFacets(), initWorkbench(), loadLanStatus({ silent: true })]);
+  initDevHotReload({
+    devMode: Boolean(state.facets?.server?.dev_mode),
+    bootId: state.facets?.server?.boot_id || "",
+    getActiveTab: () => state.activeTab,
+  });
   await runSearch(false);
-  els.searchInput.focus();
 }
 
 init();

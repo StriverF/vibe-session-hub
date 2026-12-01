@@ -83,6 +83,7 @@ LOCAL_STATE_DIR = Path(
 LOCAL_SYNC_ROOT = LOCAL_STATE_DIR / "sync"
 NODES_DIR = LOCAL_SYNC_ROOT / "nodes"
 MANUAL_LINKS_DIR = LOCAL_SYNC_ROOT / "manual_links"
+LIVE_DIR = LOCAL_SYNC_ROOT / "live"
 
 ICLOUD_ROOT = Path(
     os.path.expanduser("~/Library/Mobile Documents/com~apple~CloudDocs")
@@ -94,6 +95,17 @@ ICLOUD_SYNC_ROOT = Path(
 INDEX_DB_PATH = LOCAL_STATE_DIR / "index.db"
 MACHINE_FILE = LOCAL_STATE_DIR / "machine.json"
 PREFERENCES_FILE = LOCAL_STATE_DIR / "preferences.json"
+LIVE_STATE_FILE = LOCAL_STATE_DIR / "live_state.json"
+
+DEFAULT_WORKBENCH_TOOLS: tuple[str, ...] = (
+    "claude-magpie",
+    "claude-desktop",
+    "codex",
+    "cursor",
+    "antigravity",
+)
+
+DEFAULT_LAN_PEER_PORT = 17385
 
 VALID_THEMES = {
     "prism-aurora",
@@ -109,6 +121,11 @@ VALID_THEMES = {
 DEFAULT_PREFERENCES = {
     "theme": "prism-aurora",
     "disabled_index_tools": [],
+    "workbench_tools": list(DEFAULT_WORKBENCH_TOOLS),
+    "lan_peer_enabled": False,
+    "lan_peer_port": DEFAULT_LAN_PEER_PORT,
+    "notify_on_waiting": True,
+    "notify_on_finished": False,
 }
 
 
@@ -122,6 +139,22 @@ def normalize_disabled_index_tools(raw: Any) -> list[str]:
         if isinstance(item, str) and item.strip() in VALID_INDEXABLE_TOOL_IDS
     }
     return [tool_id for tool_id in INDEXABLE_TOOL_IDS if tool_id in seen]
+
+
+def normalize_workbench_tools(raw: Any) -> list[str]:
+    """Validate and deduplicate favorite workbench tool IDs while preserving user order."""
+    if not isinstance(raw, (list, tuple)):
+        return list(DEFAULT_WORKBENCH_TOOLS)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        tid = item.strip()
+        if tid in VALID_INDEXABLE_TOOL_IDS and tid not in seen:
+            seen.add(tid)
+            result.append(tid)
+    return result
 
 VALID_MACHINE_TYPES = frozenset(
     {
@@ -257,16 +290,30 @@ class HubPaths:
             return False
         return self.icloud_root.exists()
 
+    @property
+    def live_dir(self) -> Path:
+        return self.local_sync_root / "live"
+
+    @property
+    def live_state_file(self) -> Path:
+        return self.state_dir / "live_state.json"
+
+    @property
+    def peers_file(self) -> Path:
+        return self.state_dir / "peers.json"
+
     def ensure_dirs(self, local_only: bool = False) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.nodes_dir.mkdir(parents=True, exist_ok=True)
         self.manual_links_dir.mkdir(parents=True, exist_ok=True)
+        self.live_dir.mkdir(parents=True, exist_ok=True)
         if self.is_icloud_enabled(local_only):
             try:
                 (self.icloud_sync_root / "nodes").mkdir(parents=True, exist_ok=True)
                 (self.icloud_sync_root / "manual_links").mkdir(
                     parents=True, exist_ok=True
                 )
+                (self.icloud_sync_root / "live").mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 logger.debug("iCloud directory creation skipped: %s", exc)
 
@@ -672,6 +719,11 @@ def get_preferences(preferences_file: Path | None = None) -> dict[str, Any]:
     prefs: dict[str, Any] = {
         "theme": DEFAULT_PREFERENCES["theme"],
         "disabled_index_tools": [],
+        "workbench_tools": list(DEFAULT_WORKBENCH_TOOLS),
+        "lan_peer_enabled": False,
+        "lan_peer_port": DEFAULT_LAN_PEER_PORT,
+        "notify_on_waiting": True,
+        "notify_on_finished": False,
     }
     if target_file.exists():
         try:
@@ -687,6 +739,20 @@ def get_preferences(preferences_file: Path | None = None) -> dict[str, Any]:
                     prefs["disabled_index_tools"] = normalize_disabled_index_tools(
                         raw.get("disabled_index_tools")
                     )
+                if "workbench_tools" in raw:
+                    prefs["workbench_tools"] = normalize_workbench_tools(
+                        raw.get("workbench_tools")
+                    )
+                if isinstance(raw.get("lan_peer_enabled"), bool):
+                    prefs["lan_peer_enabled"] = raw["lan_peer_enabled"]
+                if raw.get("lan_peer_port") is not None:
+                    parsed_lan_port = parse_port(raw.get("lan_peer_port"), default=0)
+                    if parsed_lan_port:
+                        prefs["lan_peer_port"] = parsed_lan_port
+                if isinstance(raw.get("notify_on_waiting"), bool):
+                    prefs["notify_on_waiting"] = raw["notify_on_waiting"]
+                if isinstance(raw.get("notify_on_finished"), bool):
+                    prefs["notify_on_finished"] = raw["notify_on_finished"]
         except Exception as exc:
             logger.debug("Ignoring unreadable preferences file %s: %s", target_file, exc)
     return prefs
@@ -699,6 +765,11 @@ def update_preferences(
     theme: str | None = None,
     port: int | None = None,
     disabled_index_tools: Iterable[str] | None = None,
+    workbench_tools: Iterable[str] | None = None,
+    lan_peer_enabled: bool | None = None,
+    lan_peer_port: int | None = None,
+    notify_on_waiting: bool | None = None,
+    notify_on_finished: bool | None = None,
     preferences_file: Path | None = None,
 ) -> dict[str, Any]:
     target_file = preferences_file or PREFERENCES_FILE
@@ -714,5 +785,17 @@ def update_preferences(
             prefs["disabled_index_tools"] = normalize_disabled_index_tools(
                 list(disabled_index_tools)
             )
+        if workbench_tools is not None:
+            prefs["workbench_tools"] = normalize_workbench_tools(list(workbench_tools))
+        if lan_peer_enabled is not None:
+            prefs["lan_peer_enabled"] = bool(lan_peer_enabled)
+        if lan_peer_port is not None:
+            parsed_lan_port = parse_port(lan_peer_port, default=0)
+            if parsed_lan_port:
+                prefs["lan_peer_port"] = parsed_lan_port
+        if notify_on_waiting is not None:
+            prefs["notify_on_waiting"] = bool(notify_on_waiting)
+        if notify_on_finished is not None:
+            prefs["notify_on_finished"] = bool(notify_on_finished)
         _write_json_atomic(target_file, prefs)
         return prefs
