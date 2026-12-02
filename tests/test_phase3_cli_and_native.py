@@ -536,6 +536,41 @@ expect(outMuted.isEmpty, "muted planner must emit nothing")
 let outAfterMute = planner.evaluate(snapshot: makeSnap(waiting: 1, sessions: [waitMuted]), now: t0.addingTimeInterval(120), frontmostBundleId: "com.apple.Safari")
 expect(outAfterMute.isEmpty, "stale waiting edge seen during mute must not replay after unmute")
 
+// 6. Compact island popover logic: machine symbols, session sorting, and bounded height
+expect(machineSymbolName(for: "macbook-pro") == "laptopcomputer", "macbook-pro maps to laptopcomputer")
+expect(machineSymbolName(for: "mac-studio") == "macstudio", "mac-studio maps to macstudio")
+expect(machineSymbolName(for: "mac-mini") == "macmini", "mac-mini maps to macmini")
+expect(statusLabelShort(for: .waiting) == "待确认", "waiting label matches")
+expect(statusLabelShort(for: .unread) == "跑完未看", "unread label matches")
+expect(statusLabelShort(for: .working) == "运行中", "working label matches")
+
+let sWork = makeSession(uid: "u-work", status: .working, statusSinceMs: 5000, updatedAtMs: 5000)
+let sWait = makeSession(uid: "u-wait", status: .waiting, statusSinceMs: 2000, updatedAtMs: 2000, reason: "Confirm schema?")
+let sUnread = makeSession(uid: "u-unread", status: .unread, statusSinceMs: 4000, updatedAtMs: 4000)
+let machineMix = LiveMachineBrief(
+    machineId: "m-local",
+    machineName: "MacBook Pro",
+    isLocal: true,
+    lanConnected: false,
+    canRemoteOpenLan: false,
+    liveOnline: true,
+    tools: [
+        LiveToolBrief(tool: "claude-magpie", label: "Claude Magpie", isFavorite: true, isIdle: false, sessions: [sWork, sWait, sUnread, sWait]),
+        LiveToolBrief(tool: "codex", label: "Codex", isFavorite: true, isIdle: true, sessions: []),
+    ],
+    machineType: "macbook-pro"
+)
+let sortedSessions = sortedMachineActiveSessions(for: machineMix)
+expect(sortedSessions.map { $0.uid } == ["u-wait", "u-unread", "u-work"], "active sessions deduplicated & sorted waiting > unread > working")
+
+let hEmpty = computePopoverHeight(snapshot: nil)
+expect(hEmpty >= 200.0 && hEmpty <= 260.0, "empty popover stays compact")
+let hPopulated = computePopoverHeight(snapshot: LiveSnapshotBrief(
+    waitingCount: 1, unreadCount: 1, workingCount: 1, idleToolsCount: 1, totalActive: 3,
+    urgentWaiting: [sWait], machines: [machineMix], allSessions: [sWait, sUnread, sWork]
+))
+expect(hPopulated > hEmpty && hPopulated <= 540.0, "populated popover height scales within bounds")
+
 print("STATUS_BAR_LOGIC_TESTS_OK")
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -576,8 +611,24 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
             encoding="utf-8"
         )
         self.assertIn("StatusBarLogic.swift", pkg_text)
+        self.assertIn("StatusBarPopoverView.swift", pkg_text)
         self.assertIn("StatusBarController.swift", pkg_text)
+        self.assertIn("-framework SwiftUI", pkg_text)
         self.assertIn("-framework UserNotifications", pkg_text)
+
+        # Regression guard: restrained monochrome menu-bar digit (no red badge text)
+        # and island-card popover (no glossy traffic-light emoji bullets).
+        ctrl_text = (PROJECT_ROOT / "macos" / "StatusBarController.swift").read_text(
+            encoding="utf-8"
+        )
+        pop_text = (PROJECT_ROOT / "macos" / "StatusBarPopoverView.swift").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("NSPopover", ctrl_text)
+        self.assertNotIn(".systemRed", ctrl_text)
+        for noisy_ball in ("🔴", "🟠", "🔵", "🟢"):
+            self.assertNotIn(noisy_ball, ctrl_text)
+            self.assertNotIn(noisy_ball, pop_text)
 
         if sys.platform != "darwin":
             self.skipTest("macOS AppKit/WebKit SDK required for full app typecheck")
@@ -593,11 +644,14 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
                 str(PROJECT_ROOT / "macos" / "BackendUpgradeLogic.swift"),
                 str(PROJECT_ROOT / "macos" / "AntigravityOpener.swift"),
                 str(PROJECT_ROOT / "macos" / "StatusBarLogic.swift"),
+                str(PROJECT_ROOT / "macos" / "StatusBarPopoverView.swift"),
                 str(PROJECT_ROOT / "macos" / "StatusBarController.swift"),
                 str(PROJECT_ROOT / "macos" / "AppUpdater.swift"),
                 str(PROJECT_ROOT / "macos" / "VibeSessionHub.swift"),
                 "-framework",
                 "AppKit",
+                "-framework",
+                "SwiftUI",
                 "-framework",
                 "WebKit",
                 "-framework",
@@ -613,7 +667,7 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
             ],
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=60,
         )
         self.assertEqual(
             res.returncode,

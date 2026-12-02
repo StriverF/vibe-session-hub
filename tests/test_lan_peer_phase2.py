@@ -170,6 +170,7 @@ class TestLanPeerPhase2(unittest.TestCase):
                         "lastTurnEdgeAt": now_ms - 30_000,
                         "lastActivityAt": now_ms - 30_000,
                         "lastFocusedAt": now_ms - 90_000,
+                        "interruptedAwaitingPerson": True,
                         "turnWrapUp": {
                             "description": "Waiting on user",
                             "needsUser": "Deploy release now?",
@@ -388,6 +389,9 @@ class TestLanPeerPhase2(unittest.TestCase):
                     mock_remote_tool.assert_called_once_with("cursor")
 
                 # Cross-Mac Done Ack over LAN: marking Node B's session done on Node A clears it on Node B in < 1s!
+                self.assertEqual(
+                    mon_b.get_snapshot(max_age_sec=0.0)["summary"]["waiting"], 1
+                )
                 st_done, _ = _post_json(
                     f"{base_a}/api/live/done", {"uid": target_uid}
                 )

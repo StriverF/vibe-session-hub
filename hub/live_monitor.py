@@ -314,6 +314,21 @@ _CLAUDE_META_ONLY_TYPES = frozenset(
         "last-prompt",
         "ai-title",
         "summary",
+        "cost-state",
+        "tools-used",
+        "attachment",
+        "api-request-blob",
+        "api-request-shape",
+    }
+)
+
+_CLAUDE_IGNORED_SYSTEM_SUBTYPES = frozenset(
+    {
+        "stop_hook_summary",
+        "turn_duration",
+        "compact_boundary",
+        "local_command",
+        "informational",
     }
 )
 
@@ -345,13 +360,17 @@ def _inspect_claude_jsonl_tail(
         rtype = str(rec.get("type") or "")
         if not rtype or rtype in _CLAUDE_META_ONLY_TYPES:
             continue
+        if rtype == "system":
+            subtype = str(rec.get("subtype") or "").strip().lower()
+            if subtype in _CLAUDE_IGNORED_SYSTEM_SUBTYPES:
+                continue
         rec_ts = parse_iso_to_ms(rec.get("timestamp"))
-        liveness_ts = max(rec_ts, mtime_ms) if rec_ts else mtime_ms
+        event_ts = rec_ts or mtime_ms
 
         if rtype == "result":
             return {
                 "status": "idle",
-                "ts": liveness_ts,
+                "ts": event_ts,
                 "mtime_ms": mtime_ms,
                 "attention_type": None,
                 "attention_reason": "",
@@ -384,7 +403,7 @@ def _inspect_claude_jsonl_tail(
                 if has_ask:
                     return {
                         "status": "waiting",
-                        "ts": liveness_ts,
+                        "ts": event_ts,
                         "mtime_ms": mtime_ms,
                         "attention_type": "question",
                         "attention_reason": ask_question or "等待回答问题",
@@ -392,7 +411,7 @@ def _inspect_claude_jsonl_tail(
                 if has_plan:
                     return {
                         "status": "waiting",
-                        "ts": liveness_ts,
+                        "ts": event_ts,
                         "mtime_ms": mtime_ms,
                         "attention_type": "plan_approval",
                         "attention_reason": "等待确认执行方案",
@@ -400,32 +419,32 @@ def _inspect_claude_jsonl_tail(
                 if stop_reason == "end_turn":
                     return {
                         "status": "idle",
-                        "ts": liveness_ts,
+                        "ts": event_ts,
                         "mtime_ms": mtime_ms,
                         "attention_type": None,
                         "attention_reason": "",
                     }
                 if has_tool or stop_reason == "tool_use" or not stop_reason:
-                    is_fresh = -5_000 <= (now_ms - liveness_ts) <= stale_working_ms
+                    is_fresh = -5_000 <= (now_ms - event_ts) <= stale_working_ms
                     return {
                         "status": "working" if is_fresh else "idle",
-                        "ts": liveness_ts,
+                        "ts": event_ts,
                         "mtime_ms": mtime_ms,
                         "attention_type": None,
                         "attention_reason": "",
                     }
             return {
                 "status": "idle",
-                "ts": liveness_ts,
+                "ts": event_ts,
                 "mtime_ms": mtime_ms,
                 "attention_type": None,
                 "attention_reason": "",
             }
         if rtype in ("user", "progress", "api-request", "system"):
-            is_fresh = -5_000 <= (now_ms - liveness_ts) <= stale_working_ms
+            is_fresh = -5_000 <= (now_ms - event_ts) <= stale_working_ms
             return {
                 "status": "working" if is_fresh else "idle",
-                "ts": liveness_ts,
+                "ts": event_ts,
                 "mtime_ms": mtime_ms,
                 "attention_type": None,
                 "attention_reason": "",
@@ -499,34 +518,64 @@ def _collect_claude_family_live(
         tw = meta.get("turnWrapUp")
         tw_dict = tw if isinstance(tw, dict) else {}
 
+        last_assistant_uuid = str(meta.get("lastAssistantUuid") or "").strip()
+        pts_target_uuid = str(
+            pts_dict.get("summarizes_uuid") or meta.get("postTurnSummaryFor") or ""
+        ).strip()
+        pts_is_stale = bool(
+            last_assistant_uuid
+            and pts_target_uuid
+            and pts_target_uuid != last_assistant_uuid
+        )
+
         status_cat = str(pts_dict.get("status_category") or "").strip().lower()
         needs_action = clean_text(str(pts_dict.get("needs_action") or ""))
         needs_user = clean_text(str(tw_dict.get("needsUser") or ""))
         interrupted_awaiting = meta.get("interruptedAwaitingPerson")
         has_interrupted_wait = interrupted_awaiting not in (None, False, "", {}, [])
 
-        has_waiting_signal = (
-            status_cat == "blocked"
-            or bool(needs_action)
-            or bool(needs_user)
-            or has_interrupted_wait
-        )
-
         # Quick skip for clearly old & focused & non-working sessions before touching JSONL
         turn_in_progress = latest_user_at > 0 and latest_user_at > last_turn_edge_at
+        user_replied_after_turn = (
+            latest_user_at > 0
+            and last_turn_edge_at > 0
+            and latest_user_at > last_turn_edge_at
+        )
         is_recent_focus_unread = (
             last_turn_edge_at > 0
             and last_turn_edge_at > last_focused_at
             and (now_ms - last_turn_edge_at <= unread_window_ms)
         )
         waiting_ref_ts = last_turn_edge_at or last_activity_at or updated_at
-        is_recent_waiting = has_waiting_signal and (
+        within_waiting_window = (
             waiting_ref_ts <= 0 or (now_ms - waiting_ref_ts <= waiting_window_ms)
+        )
+        # Hard waits (explicit interruption awaiting approval) remain active until resumed.
+        # Soft post-turn cues (postTurnSummary.blocked/needs_action, turnWrapUp.needsUser)
+        # are static snapshots on an already-ended turn and are never cleared by Claude on view,
+        # so clear them automatically once the user focuses/views the session natively.
+        has_hard_meta_wait = has_interrupted_wait and not user_replied_after_turn
+        has_pts_wait = (not pts_is_stale) and (
+            status_cat == "blocked" or bool(needs_action)
+        )
+        has_soft_meta_wait = (not user_replied_after_turn) and (
+            has_pts_wait or bool(needs_user)
+        )
+        focused_after_turn = (
+            last_focused_at > 0
+            and waiting_ref_ts > 0
+            and last_focused_at >= waiting_ref_ts
+        )
+        is_recent_hard_wait = has_hard_meta_wait and within_waiting_window
+        is_recent_soft_wait = (
+            has_soft_meta_wait and (not focused_after_turn) and within_waiting_window
         )
 
         jsonl_path = _get_jsonl(cli_id) if (
             turn_in_progress
-            or is_recent_waiting
+            or is_recent_hard_wait
+            or is_recent_soft_wait
+            or ((has_hard_meta_wait or has_soft_meta_wait) and within_waiting_window)
             or is_recent_focus_unread
             or (now_ms - updated_at <= max(stale_working_ms * 2, 30 * 60 * 1000))
         ) else None
@@ -549,6 +598,7 @@ def _collect_claude_family_live(
 
         raw_status = "idle"
         has_unread = False
+        waiting_dismissible_on_read = False
         attention_type: str | None = None
         attention_reason = ""
         status_since = updated_at
@@ -568,13 +618,24 @@ def _collect_claude_family_live(
                 status_since = latest_user_at
             else:
                 raw_status = "idle"
-        elif is_recent_waiting:
+        elif is_recent_hard_wait:
             raw_status = "waiting"
+            attention_type = "decision"
+            attention_reason = (
+                needs_user
+                or (needs_action if not pts_is_stale else "")
+                or (clean_text(unwrap_summary_value(pts_dict)) if not pts_is_stale else "")
+                or "等待你的确认或决策"
+            )[:MAX_SNIPPET_CHARS]
+            status_since = waiting_ref_ts
+        elif is_recent_soft_wait:
+            raw_status = "waiting"
+            waiting_dismissible_on_read = True
             attention_type = "question" if needs_user else "decision"
             attention_reason = (
                 needs_user
-                or needs_action
-                or clean_text(unwrap_summary_value(pts_dict))
+                or (needs_action if not pts_is_stale else "")
+                or (clean_text(unwrap_summary_value(pts_dict)) if not pts_is_stale else "")
                 or "等待你的确认或决策"
             )[:MAX_SNIPPET_CHARS]
             status_since = waiting_ref_ts
@@ -639,6 +700,7 @@ def _collect_claude_family_live(
                 "title": title,
                 "raw_status": raw_status,
                 "has_unread": has_unread,
+                "waiting_dismissible_on_read": waiting_dismissible_on_read,
                 "attention_type": attention_type,
                 "attention_reason": attention_reason,
                 "status_since": int(status_since or updated_at),
@@ -971,8 +1033,10 @@ def _collect_codex_live(
                         u_ord = max_user_ord.get(q_tid, -1)
                         if q_ord <= u_ord:
                             continue
-                        # Ensure the question belongs to the current latest turn (or no turn info exists)
+                        # Ensure the question belongs to an active latest turn (not completed/aborted)
                         lt = latest_turns.get(q_tid)
+                        if lt and lt.get("status") in ("completed", "failed", "interrupted"):
+                            continue
                         q_turn_id = str(qr["turn_id"] or "")
                         if lt and lt.get("turn_id") and q_turn_id and lt["turn_id"] != q_turn_id:
                             continue
@@ -1868,15 +1932,17 @@ def _apply_subagent_rollup(rec: dict[str, Any]) -> dict[str, Any]:
     rec["active_subagent_count"] = len(working_subs) + len(waiting_subs)
     rec["waiting_subagent_count"] = len(waiting_subs)
 
-    if waiting_subs and rec.get("raw_status") != "waiting":
-        rec["raw_status"] = "waiting"
-        rec["attention_type"] = "subagent"
-        lead = waiting_subs[0]
-        detail = lead.get("summary") or lead.get("name") or "子任务"
-        rec["attention_reason"] = f"子任务等待确认：{detail}"[:MAX_SNIPPET_CHARS]
-        rec["status_since"] = max(
-            int(rec.get("status_since") or 0), int(lead.get("updated_at") or 0)
-        )
+    if waiting_subs:
+        rec["waiting_dismissible_on_read"] = False
+        if rec.get("raw_status") != "waiting":
+            rec["raw_status"] = "waiting"
+            rec["attention_type"] = "subagent"
+            lead = waiting_subs[0]
+            detail = lead.get("summary") or lead.get("name") or "子任务"
+            rec["attention_reason"] = f"子任务等待确认：{detail}"[:MAX_SNIPPET_CHARS]
+            rec["status_since"] = max(
+                int(rec.get("status_since") or 0), int(lead.get("updated_at") or 0)
+            )
     elif working_subs and rec.get("raw_status") == "idle":
         rec["raw_status"] = "working"
         rec["status_since"] = max(
@@ -1927,6 +1993,8 @@ def _finalize_effective_status(
     ack_ts = merged_read_acks.get(uid)
     if ack_ts is not None and updated_at <= ack_ts:
         has_unread = False
+        if raw_status == "waiting" and bool(rec.get("waiting_dismissible_on_read")):
+            raw_status = "idle"
 
     if raw_status == "waiting":
         eff_status = "waiting"

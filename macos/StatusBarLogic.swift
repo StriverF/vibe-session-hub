@@ -7,7 +7,7 @@ enum LiveSessionStatus: String, Equatable {
     case idle
 }
 
-struct LiveSessionBrief: Equatable {
+struct LiveSessionBrief: Equatable, Identifiable {
     let uid: String
     let sessionId: String
     let tool: String
@@ -25,17 +25,62 @@ struct LiveSessionBrief: Equatable {
     let cliTerminal: String
     let cliTty: String
     let cwd: String
+    let summary: String
+
+    var id: String { uid }
+
+    init(
+        uid: String,
+        sessionId: String,
+        tool: String,
+        toolLabel: String,
+        machineId: String,
+        machineName: String,
+        isLocal: Bool,
+        canRemoteOpenLan: Bool,
+        title: String,
+        status: LiveSessionStatus,
+        attentionReason: String,
+        statusSinceMs: Int64,
+        updatedAtMs: Int64,
+        runtimeKind: String,
+        cliTerminal: String,
+        cliTty: String,
+        cwd: String,
+        summary: String = ""
+    ) {
+        self.uid = uid
+        self.sessionId = sessionId
+        self.tool = tool
+        self.toolLabel = toolLabel
+        self.machineId = machineId
+        self.machineName = machineName
+        self.isLocal = isLocal
+        self.canRemoteOpenLan = canRemoteOpenLan
+        self.title = title
+        self.status = status
+        self.attentionReason = attentionReason
+        self.statusSinceMs = statusSinceMs
+        self.updatedAtMs = updatedAtMs
+        self.runtimeKind = runtimeKind
+        self.cliTerminal = cliTerminal
+        self.cliTty = cliTty
+        self.cwd = cwd
+        self.summary = summary
+    }
 }
 
-struct LiveToolBrief: Equatable {
+struct LiveToolBrief: Equatable, Identifiable {
     let tool: String
     let label: String
     let isFavorite: Bool
     let isIdle: Bool
     let sessions: [LiveSessionBrief]
+
+    var id: String { tool }
 }
 
-struct LiveMachineBrief: Equatable {
+struct LiveMachineBrief: Equatable, Identifiable {
     let machineId: String
     let machineName: String
     let isLocal: Bool
@@ -43,6 +88,29 @@ struct LiveMachineBrief: Equatable {
     let canRemoteOpenLan: Bool
     let liveOnline: Bool
     let tools: [LiveToolBrief]
+    let machineType: String
+
+    var id: String { machineId }
+
+    init(
+        machineId: String,
+        machineName: String,
+        isLocal: Bool,
+        lanConnected: Bool,
+        canRemoteOpenLan: Bool,
+        liveOnline: Bool,
+        tools: [LiveToolBrief],
+        machineType: String = "mac"
+    ) {
+        self.machineId = machineId
+        self.machineName = machineName
+        self.isLocal = isLocal
+        self.lanConnected = lanConnected
+        self.canRemoteOpenLan = canRemoteOpenLan
+        self.liveOnline = liveOnline
+        self.tools = tools
+        self.machineType = machineType
+    }
 }
 
 struct LiveSnapshotBrief: Equatable {
@@ -129,6 +197,7 @@ func parseLiveSessionBrief(
     let canRemoteLan = boolValue(dict["can_remote_open_lan"], default: fallbackCanRemoteLan)
     let title = stringValue(dict["title"], default: sessionId.isEmpty ? uid : sessionId)
     let attentionReason = stringValue(dict["attention_reason"])
+    let summary = stringValue(dict["summary"])
     let updatedAtMs = int64Value(dict["updated_at"])
     let statusSinceMs = int64Value(dict["status_since"])
     let runtimeKind = stringValue(dict["runtime_kind"], default: "desktop")
@@ -153,7 +222,8 @@ func parseLiveSessionBrief(
         runtimeKind: runtimeKind,
         cliTerminal: cliTerminal,
         cliTty: cliTty,
-        cwd: cwd
+        cwd: cwd,
+        summary: summary
     )
 }
 
@@ -175,6 +245,7 @@ func parseLiveSnapshotBrief(from json: [String: Any]) -> LiveSnapshotBrief? {
         for m in rawMachines {
             let mid = stringValue(m["machine_id"])
             let mname = stringValue(m["machine_name"], default: mid)
+            let mtype = stringValue(m["machine_type"], default: "mac")
             let isLocal = boolValue(m["is_local"])
             let lanConnected = boolValue(m["lan_connected"])
             let canRemoteLan = boolValue(m["can_remote_open_lan"])
@@ -224,7 +295,8 @@ func parseLiveSnapshotBrief(from json: [String: Any]) -> LiveSnapshotBrief? {
                     lanConnected: lanConnected,
                     canRemoteOpenLan: canRemoteLan,
                     liveOnline: liveOnline,
-                    tools: tools
+                    tools: tools,
+                    machineType: mtype
                 )
             )
         }
@@ -358,6 +430,94 @@ func formatElapsedShort(sinceMs: Int64, nowMs: Int64) -> String {
     let hours = mins / 60
     if hours < 24 { return "\(hours)h" }
     return "\(hours / 24)d"
+}
+
+func statusPriorityRank(_ status: LiveSessionStatus) -> Int {
+    switch status {
+    case .waiting: return 0
+    case .unread: return 1
+    case .working: return 2
+    case .idle: return 3
+    }
+}
+
+func statusLabelShort(for status: LiveSessionStatus) -> String {
+    switch status {
+    case .waiting: return "待确认"
+    case .unread: return "跑完未看"
+    case .working: return "运行中"
+    case .idle: return "空闲"
+    }
+}
+
+func machineSymbolName(for machineType: String) -> String {
+    switch machineType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "macbook-pro", "macbook-air", "macbook", "laptop":
+        return "laptopcomputer"
+    case "mac-studio":
+        return "macstudio"
+    case "mac-mini":
+        return "macmini"
+    case "mac-pro":
+        return "macpro.gen3"
+    default:
+        return "desktopcomputer"
+    }
+}
+
+func sortedMachineActiveSessions(for machine: LiveMachineBrief) -> [LiveSessionBrief] {
+    var seen = Set<String>()
+    var flat: [LiveSessionBrief] = []
+    for tool in machine.tools {
+        for session in tool.sessions where session.status != .idle {
+            if seen.insert(session.uid).inserted {
+                flat.append(session)
+            }
+        }
+    }
+    return flat.sorted { a, b in
+        let ra = statusPriorityRank(a.status)
+        let rb = statusPriorityRank(b.status)
+        if ra != rb { return ra < rb }
+        if a.statusSinceMs != b.statusSinceMs { return a.statusSinceMs > b.statusSinceMs }
+        return a.updatedAtMs > b.updatedAtMs
+    }
+}
+
+func computePopoverHeight(
+    snapshot: LiveSnapshotBrief?,
+    minHeight: Double = 220.0,
+    maxHeight: Double = 540.0
+) -> Double {
+    guard let snap = snapshot, !snap.machines.isEmpty else {
+        return minHeight
+    }
+    var height: Double = 46.0 + 38.0 + 20.0 // header + footer + vertical padding
+    for (idx, machine) in snap.machines.enumerated() {
+        if idx > 0 { height += 10.0 }
+        let active = sortedMachineActiveSessions(for: machine)
+        let idleTools = machine.tools.filter { $0.isIdle && $0.isFavorite }
+        height += 36.0 // island header + inner padding
+        if active.isEmpty {
+            height += idleTools.isEmpty ? 34.0 : 8.0
+        } else {
+            let shown = min(active.count, 8)
+            for s in active.prefix(shown) {
+                let hasBrief = !s.attentionReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !s.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                height += hasBrief ? 68.0 : 50.0
+            }
+            height += Double(max(0, shown - 1)) * 6.0
+            if active.count > shown {
+                height += 24.0
+            }
+        }
+        if !idleTools.isEmpty {
+            let rows = max(1, Int(ceil(Double(idleTools.count) / 3.0)))
+            height += 12.0 + Double(rows) * 28.0
+        }
+    }
+    return min(maxHeight, max(minHeight, height))
 }
 
 struct NotificationPlanner {
