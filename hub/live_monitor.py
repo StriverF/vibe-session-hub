@@ -1990,11 +1990,18 @@ def _finalize_effective_status(
         if not is_revived_working and updated_at <= done_ts:
             return None
 
+    effective_rec = rec
     ack_ts = merged_read_acks.get(uid)
     if ack_ts is not None and updated_at <= ack_ts:
         has_unread = False
         if raw_status == "waiting" and bool(rec.get("waiting_dismissible_on_read")):
-            raw_status = "idle"
+            effective_rec = dict(rec)
+            effective_rec["raw_status"] = "idle"
+            effective_rec["attention_type"] = None
+            effective_rec["attention_reason"] = ""
+            effective_rec["waiting_dismissible_on_read"] = False
+            _apply_subagent_rollup(effective_rec)
+            raw_status = str(effective_rec.get("raw_status") or "idle")
 
     if raw_status == "waiting":
         eff_status = "waiting"
@@ -2005,7 +2012,7 @@ def _finalize_effective_status(
     else:
         return None
 
-    out = dict(rec)
+    out = dict(effective_rec)
     out["status"] = eff_status
     out["has_unread"] = has_unread
     if out.get("title"):

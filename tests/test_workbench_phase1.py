@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -1446,6 +1447,78 @@ class TestWorkbenchPhase1(unittest.TestCase):
             cm4 = _find_tool(snap4, mid, "claude-magpie")
             assert cm4 is not None
             self.assertEqual(cm4["sessions"], [])
+
+            # D. Soft-waiting parent with an active working subagent: opening via Hub (ack_read)
+            #    clears the soft wait and preserves `working` status for the running subagent!
+            clock[0] = t0 + 60_000
+            now_d = clock[0]
+            (cp.claude_magpie_sessions_root / "local_soft_sub.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_soft_sub",
+                        "cliSessionId": "cli-soft-sub",
+                        "title": "Parent with background worker",
+                        "latestUserFrameAt": now_d - 90_000,
+                        "lastTurnEdgeAt": now_d - 40_000,
+                        "lastActivityAt": now_d - 40_000,
+                        "lastFocusedAt": now_d - 80_000,
+                        "turnWrapUp": {
+                            "description": "Kicked off background worker",
+                            "needsUser": "Anything else while worker runs?",
+                        },
+                        "isArchived": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (proj_dir / "cli-soft-sub.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Worker running."}]},
+                        "timestamp": now_d - 40_000,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sub_dir = proj_dir / "cli-soft-sub" / "subagents"
+            sub_dir.mkdir(parents=True)
+            sub_file = sub_dir / "agent-bg-1.jsonl"
+            sub_file.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "stop_reason": "tool_use",
+                            "content": [{"type": "tool_use", "name": "Bash"}],
+                        },
+                        "timestamp": now_d - 5_000,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sub_ts = (now_d - 5_000) / 1000.0
+            os.utime(sub_file, (sub_ts, sub_ts))
+
+            snap5 = mon.refresh(sync_icloud=False)
+            cm5 = _find_tool(snap5, mid, "claude-magpie")
+            assert cm5 is not None
+            self.assertEqual(len(cm5["sessions"]), 1)
+            self.assertEqual(cm5["sessions"][0]["session_id"], "local_soft_sub")
+            self.assertEqual(cm5["sessions"][0]["status"], "waiting")
+            self.assertEqual(cm5["sessions"][0]["active_subagent_count"], 1)
+
+            mon.ack_read(f"{mid}:claude-magpie:local_soft_sub")
+            snap6 = mon.refresh(sync_icloud=False)
+            cm6 = _find_tool(snap6, mid, "claude-magpie")
+            assert cm6 is not None
+            self.assertEqual(len(cm6["sessions"]), 1)
+            self.assertEqual(cm6["sessions"][0]["session_id"], "local_soft_sub")
+            self.assertEqual(cm6["sessions"][0]["status"], "working")
+            self.assertEqual(cm6["sessions"][0]["active_subagent_count"], 1)
+            self.assertEqual(cm6["sessions"][0]["attention_reason"], "")
 
 
 if __name__ == "__main__":
