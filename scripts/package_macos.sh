@@ -196,7 +196,7 @@ APP_MAIN_BIN="$WORK_DIR/VibeSessionHub"
 
 compile_swift_binary "$SEND_URL_BIN" -framework AppKit -framework CoreServices "$PROJECT_DIR/macos/send_url_to_pid.swift"
 compile_swift_binary "$AGY_OPEN_BIN" -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreServices "$PROJECT_DIR/macos/AntigravityOpener.swift" "$PROJECT_DIR/macos/open_antigravity_session_main.swift"
-compile_swift_binary "$APP_MAIN_BIN" -framework AppKit -framework WebKit -framework ApplicationServices -framework Carbon -framework CoreServices -framework UserNotifications "$PROJECT_DIR/macos/BackendUpgradeLogic.swift" "$PROJECT_DIR/macos/AntigravityOpener.swift" "$PROJECT_DIR/macos/StatusBarLogic.swift" "$PROJECT_DIR/macos/StatusBarController.swift" "$PROJECT_DIR/macos/AppUpdater.swift" "$PROJECT_DIR/macos/VibeSessionHub.swift"
+compile_swift_binary "$APP_MAIN_BIN" -framework AppKit -framework SwiftUI -framework WebKit -framework ApplicationServices -framework Carbon -framework CoreServices -framework UserNotifications "$PROJECT_DIR/macos/BackendUpgradeLogic.swift" "$PROJECT_DIR/macos/AntigravityOpener.swift" "$PROJECT_DIR/macos/StatusBarLogic.swift" "$PROJECT_DIR/macos/StatusBarPopoverView.swift" "$PROJECT_DIR/macos/StatusBarController.swift" "$PROJECT_DIR/macos/AppUpdater.swift" "$PROJECT_DIR/macos/VibeSessionHub.swift"
 
 echo "==> [3/4] Assembling standalone app bundle: $APP_BUNDLE"
 rm -rf "$APP_BUNDLE"

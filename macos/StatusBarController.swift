@@ -1,29 +1,22 @@
 import AppKit
 import Foundation
+import SwiftUI
 import UserNotifications
 
-private final class StatusMenuPayload: NSObject {
-    enum Kind {
-        case openSession(LiveSessionBrief)
-        case openIdleTool(machineId: String, isLocal: Bool, canRemoteOpenLan: Bool, tool: String, label: String)
-    }
-
-    let kind: Kind
-
-    init(_ kind: Kind) {
-        self.kind = kind
-        super.init()
-    }
-}
-
-final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCenterDelegate {
+final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let hubPort: Int
     private let onShowMainWindow: () -> Void
     private let onQuitApp: () -> Void
     private let onOpenLocalAntigravity: (_ sessionId: String, _ title: String, _ cwd: String) -> Void
 
+    private let popoverWidth: CGFloat = 404.0
     private var statusItem: NSStatusItem?
-    private let statusMenu = NSMenu()
+    private let popover = NSPopover()
+    private let popoverModel = StatusBarPopoverModel()
+    private var hostingController: NSHostingController<StatusBarPopoverView>?
+    private var outsideClickMonitor: Any?
+    private var escapeKeyMonitor: Any?
+
     private var pollTimer: Timer?
     private var latestSnapshot: LiveSnapshotBrief?
     private var planner = NotificationPlanner(
@@ -52,6 +45,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
         self.onQuitApp = onQuitApp
         self.onOpenLocalAntigravity = onOpenLocalAntigravity
         super.init()
+        wirePopoverCallbacks()
     }
 
     private func endpointURL(_ pathWithQuery: String) -> URL {
@@ -60,6 +54,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
 
     func start() {
         isStopped = false
+        setupPopover()
         setupStatusItem()
         configureNotificationCenterIfSupported()
         fetchPreferencesAsync()
@@ -75,6 +70,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
 
     func stop() {
         isStopped = true
+        closePopover()
         pollTimer?.invalidate()
         pollTimer = nil
         if let item = statusItem {
@@ -85,14 +81,66 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
 
     func refreshNow() {
         fetchPreferencesAsync()
-        pollSnapshotAsync()
+        pollSnapshotAsync(forceRefresh: true)
+    }
+
+    // MARK: - Popover & Status Item Setup
+
+    private func wirePopoverCallbacks() {
+        popoverModel.onOpenSession = { [weak self] session in
+            self?.closePopover()
+            self?.openSessionFromMenuOrNotification(session)
+        }
+        popoverModel.onMarkSessionDone = { [weak self] session in
+            self?.markSessionDoneFromPopover(session)
+        }
+        popoverModel.onOpenIdleTool = { [weak self] machineId, isLocal, canRemoteOpenLan, tool in
+            self?.closePopover()
+            self?.openIdleTool(
+                machineId: machineId,
+                isLocal: isLocal,
+                canRemoteOpenLan: canRemoteOpenLan,
+                tool: tool
+            )
+        }
+        popoverModel.onRefresh = { [weak self] in
+            self?.refreshNow()
+        }
+        popoverModel.onShowNotificationMenu = { [weak self] in
+            self?.showNotificationSettingsMenu()
+        }
+        popoverModel.onOpenMainWindow = { [weak self] in
+            self?.closePopover()
+            self?.onShowMainWindow()
+        }
+        popoverModel.onQuitApp = { [weak self] in
+            self?.closePopover()
+            self?.onQuitApp()
+        }
+    }
+
+    private func setupPopover() {
+        let controller = NSHostingController(rootView: StatusBarPopoverView(model: popoverModel))
+        controller.view.wantsLayer = true
+        self.hostingController = controller
+
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = controller
+        popover.contentSize = NSSize(
+            width: popoverWidth,
+            height: CGFloat(computePopoverHeight(snapshot: latestSnapshot))
+        )
     }
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusMenu.delegate = self
-        statusMenu.autoenablesItems = false
-        item.menu = statusMenu
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(handleStatusBarButtonClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         statusItem = item
         applyStatusBarPresentation(computeStatusBarPresentation(snapshot: nil))
     }
@@ -135,6 +183,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
         guard let button = statusItem?.button else { return }
         button.image = makeStatusBarSymbolImage()
         button.toolTip = presentation.tooltip
+        button.contentTintColor = nil
 
         if presentation.badgeText.isEmpty {
             button.imagePosition = .imageOnly
@@ -142,24 +191,225 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
             return
         }
 
-        let badgeColor: NSColor
-        switch presentation.tone {
-        case .waiting:
-            badgeColor = .systemRed
-        case .unread:
-            badgeColor = .systemOrange
-        case .working:
-            badgeColor = .systemBlue
-        case .idle:
-            badgeColor = .secondaryLabelColor
-        }
-
+        // Restrained monochrome menu-bar digit matching native macOS template tint (no red/colored badge text).
         button.imagePosition = .imageLeading
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: badgeColor,
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
         ]
         button.attributedTitle = NSAttributedString(string: " \(presentation.badgeText)", attributes: attrs)
+    }
+
+    // MARK: - Popover Presentation & Dismissal
+
+    @objc private func handleStatusBarButtonClick(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp
+            || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
+            closePopover()
+            showQuickContextMenu(for: sender)
+            return
+        }
+        togglePopover()
+    }
+
+    private func togglePopover() {
+        if popover.isShown {
+            closePopover()
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button else { return }
+        syncModelNotificationState()
+        popoverModel.nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        updatePopoverSize()
+
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        installDismissMonitors()
+
+        fetchPreferencesAsync()
+        pollSnapshotAsync(forceRefresh: true)
+    }
+
+    private func closePopover() {
+        removeDismissMonitors()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removeDismissMonitors()
+    }
+
+    private func updatePopoverSize() {
+        let targetHeight = CGFloat(computePopoverHeight(snapshot: latestSnapshot))
+        let newSize = NSSize(width: popoverWidth, height: targetHeight)
+        if abs(popover.contentSize.height - newSize.height) > 2.0
+            || abs(popover.contentSize.width - newSize.width) > 1.0 {
+            popover.contentSize = newSize
+        }
+    }
+
+    private func installDismissMonitors() {
+        removeDismissMonitors()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            guard let self = self, self.popover.isShown else { return }
+            self.closePopover()
+        }
+        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, let self = self, self.popover.isShown {
+                self.closePopover()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeDismissMonitors() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if let monitor = escapeKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            escapeKeyMonitor = nil
+        }
+    }
+
+    private func showQuickContextMenu(for button: NSStatusBarButton) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let openItem = NSMenuItem(
+            title: "打开 Vibe Session Hub 工作台",
+            action: #selector(openMainWindowAction),
+            keyEquivalent: ""
+        )
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let refreshItem = NSMenuItem(
+            title: "立即刷新状态",
+            action: #selector(refreshNowAction),
+            keyEquivalent: ""
+        )
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let waitingItem = NSMenuItem(
+            title: "待确认时发送系统通知",
+            action: #selector(toggleNotifyOnWaiting),
+            keyEquivalent: ""
+        )
+        waitingItem.target = self
+        waitingItem.state = planner.notifyOnWaiting ? .on : .off
+        menu.addItem(waitingItem)
+
+        let finishedItem = NSMenuItem(
+            title: "任务跑完时发送系统通知",
+            action: #selector(toggleNotifyOnFinished),
+            keyEquivalent: ""
+        )
+        finishedItem.target = self
+        finishedItem.state = planner.notifyOnFinished ? .on : .off
+        menu.addItem(finishedItem)
+
+        let now = Date()
+        if let until = planner.muteUntil, until > now {
+            let minsLeft = max(1, Int(ceil(until.timeIntervalSince(now) / 60.0)))
+            let unmuteItem = NSMenuItem(
+                title: "取消静音（剩余约 \(minsLeft) 分钟）",
+                action: #selector(toggleMuteOneHour),
+                keyEquivalent: ""
+            )
+            unmuteItem.target = self
+            unmuteItem.state = .on
+            menu.addItem(unmuteItem)
+        } else {
+            let muteItem = NSMenuItem(
+                title: "静音 1 小时",
+                action: #selector(toggleMuteOneHour),
+                keyEquivalent: ""
+            )
+            muteItem.target = self
+            menu.addItem(muteItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出 Vibe Session Hub",
+            action: #selector(quitAppAction),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem?.menu = menu
+        button.performClick(nil)
+        statusItem?.menu = nil
+    }
+
+    private func showNotificationSettingsMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let waitingItem = NSMenuItem(
+            title: "待确认时发送系统通知",
+            action: #selector(toggleNotifyOnWaiting),
+            keyEquivalent: ""
+        )
+        waitingItem.target = self
+        waitingItem.state = planner.notifyOnWaiting ? .on : .off
+        menu.addItem(waitingItem)
+
+        let finishedItem = NSMenuItem(
+            title: "任务跑完时发送系统通知",
+            action: #selector(toggleNotifyOnFinished),
+            keyEquivalent: ""
+        )
+        finishedItem.target = self
+        finishedItem.state = planner.notifyOnFinished ? .on : .off
+        menu.addItem(finishedItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let now = Date()
+        if let until = planner.muteUntil, until > now {
+            let minsLeft = max(1, Int(ceil(until.timeIntervalSince(now) / 60.0)))
+            let unmuteItem = NSMenuItem(
+                title: "取消静音（剩余约 \(minsLeft) 分钟）",
+                action: #selector(toggleMuteOneHour),
+                keyEquivalent: ""
+            )
+            unmuteItem.target = self
+            unmuteItem.state = .on
+            menu.addItem(unmuteItem)
+        } else {
+            let muteItem = NSMenuItem(
+                title: "静音 1 小时",
+                action: #selector(toggleMuteOneHour),
+                keyEquivalent: ""
+            )
+            muteItem.target = self
+            menu.addItem(muteItem)
+        }
+
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    private func syncModelNotificationState() {
+        popoverModel.notifyOnWaiting = planner.notifyOnWaiting
+        popoverModel.notifyOnFinished = planner.notifyOnFinished
+        popoverModel.muteUntil = planner.muteUntil
     }
 
     // MARK: - Loopback Snapshot & Preferences Sync
@@ -188,6 +438,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
                 guard let self = self, !self.isStopped else { return }
                 self.planner.notifyOnWaiting = notifyWaiting
                 self.planner.notifyOnFinished = notifyFinished
+                self.syncModelNotificationState()
                 self.ensureNotificationAuthorizationIfNeeded()
             }
         }.resume()
@@ -201,12 +452,18 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
         postLocalJSON(path: "/api/preferences", body: payload, completion: nil)
     }
 
-    private func pollSnapshotAsync() {
+    private func pollSnapshotAsync(forceRefresh: Bool = false) {
         guard !isStopped, !isFetchingSnapshot else { return }
         isFetchingSnapshot = true
+        if forceRefresh {
+            DispatchQueue.main.async { [weak self] in
+                self?.popoverModel.isRefreshing = true
+            }
+        }
 
+        let path = forceRefresh ? "/api/live/snapshot?refresh=1" : "/api/live/snapshot"
         var req = URLRequest(
-            url: endpointURL("/api/live/snapshot"),
+            url: endpointURL(path),
             cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
             timeoutInterval: 2.5
         )
@@ -216,6 +473,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
             defer {
                 DispatchQueue.main.async {
                     self?.isFetchingSnapshot = false
+                    self?.popoverModel.isRefreshing = false
                 }
             }
             guard let self = self,
@@ -231,6 +489,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, !self.isStopped else { return }
                 self.latestSnapshot = parsed
+                self.popoverModel.snapshot = parsed
+                self.popoverModel.nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                if self.popover.isShown {
+                    self.updatePopoverSize()
+                }
                 self.applyStatusBarPresentation(computeStatusBarPresentation(snapshot: parsed))
 
                 let frontmostBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -362,278 +625,14 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
         }
     }
 
-    // MARK: - Dynamic NSMenu
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        fetchPreferencesAsync()
-        pollSnapshotAsync()
-
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-
-        guard let snap = latestSnapshot else {
-            let loadingItem = NSMenuItem(title: "Vibe Session Hub · 正在连接本地服务…", action: nil, keyEquivalent: "")
-            loadingItem.isEnabled = false
-            menu.addItem(loadingItem)
-            menu.addItem(NSMenuItem.separator())
-            appendFooterItems(to: menu)
-            return
-        }
-
-        // 1. Summary header
-        var headerParts: [String] = []
-        if snap.waitingCount > 0 { headerParts.append("\(snap.waitingCount) 待确认") }
-        if snap.unreadCount > 0 { headerParts.append("\(snap.unreadCount) 跑完未看") }
-        if snap.workingCount > 0 { headerParts.append("\(snap.workingCount) 运行中") }
-        headerParts.append("\(snap.idleToolsCount) 空闲")
-        let summaryTitle = snap.totalActive > 0
-            ? "工作台 · \(headerParts.joined(separator: " · "))"
-            : "工作台 · 全部空闲（\(snap.idleToolsCount) 个常用工具待命）"
-        let headerItem = NSMenuItem(title: summaryTitle, action: nil, keyEquivalent: "")
-        headerItem.isEnabled = false
-        menu.addItem(headerItem)
-        menu.addItem(NSMenuItem.separator())
-
-        // 2. Urgent waiting section
-        if !snap.urgentWaiting.isEmpty {
-            let urgentHeader = NSMenuItem(
-                title: "待你确认（\(snap.urgentWaiting.count)）",
-                action: nil,
-                keyEquivalent: ""
-            )
-            urgentHeader.isEnabled = false
-            menu.addItem(urgentHeader)
-
-            for session in snap.urgentWaiting.prefix(6) {
-                let item = makeSessionMenuItem(session, nowMs: nowMs, includeMachineName: !session.isLocal)
-                menu.addItem(item)
-            }
-            menu.addItem(NSMenuItem.separator())
-        }
-
-        // 3. Per-machine sections
-        for machine in snap.machines {
-            let presence: String
-            if machine.isLocal {
-                presence = "本机"
-            } else if machine.lanConnected {
-                presence = "⚡ 局域网直连"
-            } else if machine.liveOnline {
-                presence = "iCloud"
-            } else {
-                presence = "离线"
-            }
-
-            let machineHeader = NSMenuItem(
-                title: "\(machine.machineName) · \(presence)",
-                action: nil,
-                keyEquivalent: ""
-            )
-            machineHeader.isEnabled = false
-            menu.addItem(machineHeader)
-
-            let activeSessions = machine.tools
-                .flatMap { $0.sessions }
-                .sorted { a, b in
-                    func rank(_ st: LiveSessionStatus) -> Int {
-                        switch st {
-                        case .waiting: return 0
-                        case .unread: return 1
-                        case .working: return 2
-                        case .idle: return 3
-                        }
-                    }
-                    let ra = rank(a.status)
-                    let rb = rank(b.status)
-                    if ra != rb { return ra < rb }
-                    return a.updatedAtMs > b.updatedAtMs
-                }
-
-            for session in activeSessions.prefix(6) {
-                menu.addItem(makeSessionMenuItem(session, nowMs: nowMs, includeMachineName: false))
-            }
-
-            if activeSessions.count > 6 {
-                let moreItem = NSMenuItem(
-                    title: "  还有 \(activeSessions.count - 6) 个活跃会话，点击下方打开工作台查看",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                moreItem.isEnabled = false
-                menu.addItem(moreItem)
-            }
-
-            let idleTools = machine.tools.filter { $0.isIdle && $0.isFavorite }
-            if !idleTools.isEmpty {
-                if machine.isLocal || machine.canRemoteOpenLan {
-                    let idleParent = NSMenuItem(
-                        title: "  🟢 空闲可用工具（\(idleTools.count)）",
-                        action: nil,
-                        keyEquivalent: ""
-                    )
-                    let idleSubmenu = NSMenu()
-                    idleSubmenu.autoenablesItems = false
-                    for tool in idleTools {
-                        let title = machine.isLocal
-                            ? "打开 \(tool.label)"
-                            : "⚡ 在 \(machine.machineName) 打开 \(tool.label)"
-                        let toolItem = NSMenuItem(
-                            title: title,
-                            action: #selector(handleMenuAction(_:)),
-                            keyEquivalent: ""
-                        )
-                        toolItem.target = self
-                        toolItem.representedObject = StatusMenuPayload(
-                            .openIdleTool(
-                                machineId: machine.machineId,
-                                isLocal: machine.isLocal,
-                                canRemoteOpenLan: machine.canRemoteOpenLan,
-                                tool: tool.tool,
-                                label: tool.label
-                            )
-                        )
-                        idleSubmenu.addItem(toolItem)
-                    }
-                    idleParent.submenu = idleSubmenu
-                    menu.addItem(idleParent)
-                } else {
-                    let names = idleTools.prefix(3).map { $0.label }.joined(separator: "、")
-                    let suffix = idleTools.count > 3 ? " 等" : ""
-                    let idleHint = NSMenuItem(
-                        title: "  🟢 \(idleTools.count) 个工具空闲（\(names)\(suffix)）",
-                        action: nil,
-                        keyEquivalent: ""
-                    )
-                    idleHint.isEnabled = false
-                    menu.addItem(idleHint)
-                }
-            } else if activeSessions.isEmpty {
-                let emptyHint = NSMenuItem(title: "  暂无活跃会话", action: nil, keyEquivalent: "")
-                emptyHint.isEnabled = false
-                menu.addItem(emptyHint)
-            }
-
-            menu.addItem(NSMenuItem.separator())
-        }
-
-        appendFooterItems(to: menu)
-    }
-
-    private func makeSessionMenuItem(
-        _ session: LiveSessionBrief,
-        nowMs: Int64,
-        includeMachineName: Bool
-    ) -> NSMenuItem {
-        let dot: String
-        switch session.status {
-        case .waiting: dot = "🔴"
-        case .unread: dot = "🟠"
-        case .working: dot = "🔵"
-        case .idle: dot = "⚪"
-        }
-
-        let hostTag = session.runtimeKind == "cli"
-            ? (session.cliTerminal.isEmpty ? "CLI" : session.cliTerminal)
-            : session.toolLabel
-        let elapsed = formatElapsedShort(sinceMs: session.statusSinceMs, nowMs: nowMs)
-        let titleCore = truncateMenuLabel(session.title, maxChars: 30)
-        var parts = ["  \(dot) [\(hostTag)] \(titleCore)"]
-        if includeMachineName && !session.machineName.isEmpty {
-            parts.append("· \(session.machineName)")
-        }
-        if !elapsed.isEmpty {
-            parts.append("(\(elapsed))")
-        }
-
-        let item = NSMenuItem(
-            title: parts.joined(separator: " "),
-            action: #selector(handleMenuAction(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
-        item.representedObject = StatusMenuPayload(.openSession(session))
-        if !session.attentionReason.isEmpty {
-            item.toolTip = session.attentionReason
-        } else if !session.isLocal && !session.canRemoteOpenLan {
-            item.toolTip = "点击复制跨机打开链接并切回工作台"
-        } else if !session.isLocal && session.canRemoteOpenLan {
-            item.toolTip = "点击通过局域网直连在「\(session.machineName)」上直接打开"
-        }
-        return item
-    }
-
-    private func appendFooterItems(to menu: NSMenu) {
-        let openAppItem = NSMenuItem(
-            title: "打开 Vibe Session Hub 工作台",
-            action: #selector(openMainWindowAction),
-            keyEquivalent: ""
-        )
-        openAppItem.target = self
-        menu.addItem(openAppItem)
-
-        let notifyParent = NSMenuItem(title: "通知设置", action: nil, keyEquivalent: "")
-        let notifySubmenu = NSMenu()
-        notifySubmenu.autoenablesItems = false
-
-        let waitingItem = NSMenuItem(
-            title: "待确认时发送系统通知",
-            action: #selector(toggleNotifyOnWaiting),
-            keyEquivalent: ""
-        )
-        waitingItem.target = self
-        waitingItem.state = planner.notifyOnWaiting ? .on : .off
-        notifySubmenu.addItem(waitingItem)
-
-        let finishedItem = NSMenuItem(
-            title: "任务跑完时发送系统通知",
-            action: #selector(toggleNotifyOnFinished),
-            keyEquivalent: ""
-        )
-        finishedItem.target = self
-        finishedItem.state = planner.notifyOnFinished ? .on : .off
-        notifySubmenu.addItem(finishedItem)
-
-        notifySubmenu.addItem(NSMenuItem.separator())
-
-        let now = Date()
-        if let until = planner.muteUntil, until > now {
-            let minsLeft = max(1, Int(ceil(until.timeIntervalSince(now) / 60.0)))
-            let unmuteItem = NSMenuItem(
-                title: "取消静音（剩余约 \(minsLeft) 分钟）",
-                action: #selector(toggleMuteOneHour),
-                keyEquivalent: ""
-            )
-            unmuteItem.target = self
-            unmuteItem.state = .on
-            notifySubmenu.addItem(unmuteItem)
-        } else {
-            let muteItem = NSMenuItem(
-                title: "静音 1 小时",
-                action: #selector(toggleMuteOneHour),
-                keyEquivalent: ""
-            )
-            muteItem.target = self
-            notifySubmenu.addItem(muteItem)
-        }
-
-        notifyParent.submenu = notifySubmenu
-        menu.addItem(notifyParent)
-
-        menu.addItem(NSMenuItem.separator())
-
-        let quitItem = NSMenuItem(
-            title: "退出 Vibe Session Hub",
-            action: #selector(quitAppAction),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-    }
-
     // MARK: - Actions
 
     @objc private func openMainWindowAction() {
         onShowMainWindow()
+    }
+
+    @objc private func refreshNowAction() {
+        refreshNow()
     }
 
     @objc private func quitAppAction() {
@@ -642,6 +641,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
 
     @objc private func toggleNotifyOnWaiting() {
         planner.notifyOnWaiting.toggle()
+        syncModelNotificationState()
         if planner.notifyOnWaiting {
             ensureNotificationAuthorizationIfNeeded()
         }
@@ -653,6 +653,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
 
     @objc private func toggleNotifyOnFinished() {
         planner.notifyOnFinished.toggle()
+        syncModelNotificationState()
         if planner.notifyOnFinished {
             ensureNotificationAuthorizationIfNeeded()
         }
@@ -669,27 +670,41 @@ final class StatusBarController: NSObject, NSMenuDelegate, UNUserNotificationCen
         } else {
             planner.muteUntil = now.addingTimeInterval(3600)
         }
+        syncModelNotificationState()
     }
 
-    @objc private func handleMenuAction(_ sender: NSMenuItem) {
-        guard let payload = sender.representedObject as? StatusMenuPayload else { return }
-        switch payload.kind {
-        case .openSession(let session):
-            openSessionFromMenuOrNotification(session)
-        case .openIdleTool(let machineId, let isLocal, let canRemoteOpenLan, let tool, _):
-            if isLocal {
-                postLocalJSON(path: "/api/live/open-tool", body: ["tool": tool], completion: nil)
-            } else if canRemoteOpenLan {
-                postLocalJSON(
-                    path: "/api/lan/remote-open",
-                    body: [
-                        "machine_id": machineId,
-                        "tool": tool,
-                        "action": "open_tool",
-                    ],
-                    completion: nil
-                )
+    private func markSessionDoneFromPopover(_ session: LiveSessionBrief) {
+        postLocalJSON(
+            path: "/api/live/done",
+            body: [
+                "uid": session.uid,
+                "updated_at": session.updatedAtMs,
+                "undo": false,
+            ],
+            completion: { [weak self] _ in
+                self?.pollSnapshotAsync(forceRefresh: true)
             }
+        )
+    }
+
+    private func openIdleTool(
+        machineId: String,
+        isLocal: Bool,
+        canRemoteOpenLan: Bool,
+        tool: String
+    ) {
+        if isLocal {
+            postLocalJSON(path: "/api/live/open-tool", body: ["tool": tool], completion: nil)
+        } else if canRemoteOpenLan {
+            postLocalJSON(
+                path: "/api/lan/remote-open",
+                body: [
+                    "machine_id": machineId,
+                    "tool": tool,
+                    "action": "open_tool",
+                ],
+                completion: nil
+            )
         }
     }
 

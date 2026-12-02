@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -1171,6 +1172,353 @@ class TestWorkbenchPhase1(unittest.TestCase):
             )
             self.assertFalse(mac_a_off["is_local"])
             self.assertFalse(mac_a_off["live_online"])
+
+    def test_claude_soft_waiting_clears_on_native_focus_and_read_ack_while_hard_waiting_persists(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t0 = 1_800_000_000_000
+            clock = [t0]
+            paths = config_mod.HubPaths.from_state_dir(
+                root / "state", icloud_root=root / "no-icloud"
+            )
+            cp = _make_empty_collector_paths(root / "clients")
+            cp.claude_magpie_sessions_root.mkdir(parents=True)
+            proj_dir = cp.claude_magpie_projects_root / "-Users-dev-repo"
+            proj_dir.mkdir(parents=True)
+
+            # 1. Soft waiting via postTurnSummary(blocked) on an ended turn + trailing stop_hook_summary
+            soft_meta_path = cp.claude_magpie_sessions_root / "local_soft_focus.json"
+            soft_meta = {
+                "sessionId": "local_soft_focus",
+                "cliSessionId": "cli-soft-focus",
+                "title": "Draft reply with question",
+                "latestUserFrameAt": t0 - 120_000,
+                "lastTurnEdgeAt": t0 - 60_000,
+                "lastActivityAt": t0 - 59_990,
+                "lastFocusedAt": t0 - 110_000,
+                "lastAssistantUuid": "asst-soft-1",
+                "postTurnSummaryFor": "asst-soft-1",
+                "postTurnSummary": {
+                    "status_category": "blocked",
+                    "needs_action": "Should we fall back to default address?",
+                    "summarizes_uuid": "asst-soft-1",
+                },
+                "isArchived": False,
+            }
+            soft_meta_path.write_text(json.dumps(soft_meta), encoding="utf-8")
+            (proj_dir / "cli-soft-focus.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "uuid": "asst-soft-1",
+                                "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Draft ready."}]},
+                                "timestamp": t0 - 60_000,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "system",
+                                "subtype": "stop_hook_summary",
+                                "timestamp": t0 - 59_995,
+                            }
+                        ),
+                        json.dumps({"type": "cost-state", "totalCostUSD": 0.1}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Soft waiting via turnWrapUp.needsUser (will be cleared via Hub read_ack)
+            (cp.claude_magpie_sessions_root / "local_soft_ack.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_soft_ack",
+                        "title": "Follow-up wrap-up",
+                        "latestUserFrameAt": t0 - 180_000,
+                        "lastTurnEdgeAt": t0 - 90_000,
+                        "lastActivityAt": t0 - 89_990,
+                        "lastFocusedAt": t0 - 170_000,
+                        "turnWrapUp": {
+                            "description": "Summary",
+                            "needsUser": "Want me to draft a Slack reply?",
+                        },
+                        "isArchived": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Stale postTurnSummary (summarizes_uuid mismatch) MUST NOT show as waiting
+            (cp.claude_magpie_sessions_root / "local_stale_pts.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_stale_pts",
+                        "title": "Stale summary session",
+                        "latestUserFrameAt": t0 - 200_000,
+                        "lastTurnEdgeAt": t0 - 100_000,
+                        "lastActivityAt": t0 - 100_000,
+                        "lastFocusedAt": t0 - 50_000,
+                        "lastAssistantUuid": "asst-new-2",
+                        "postTurnSummaryFor": "asst-old-1",
+                        "postTurnSummary": {
+                            "status_category": "blocked",
+                            "needs_action": "Old question",
+                            "summarizes_uuid": "asst-old-1",
+                        },
+                        "isArchived": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 4. Hard waiting via unanswered AskUserQuestion in JSONL (even when already focused!)
+            hard_meta_path = cp.claude_magpie_sessions_root / "local_hard_ask.json"
+            hard_meta = {
+                "sessionId": "local_hard_ask",
+                "cliSessionId": "cli-hard-ask",
+                "title": "Blocking AskUserQuestion",
+                "latestUserFrameAt": t0 - 150_000,
+                "lastTurnEdgeAt": t0 - 200_000,
+                "lastActivityAt": t0 - 30_000,
+                "lastFocusedAt": t0 - 5_000,
+                "isArchived": False,
+            }
+            hard_meta_path.write_text(json.dumps(hard_meta), encoding="utf-8")
+            hard_jsonl = proj_dir / "cli-hard-ask.jsonl"
+            hard_jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "stop_reason": "tool_use",
+                                    "content": [
+                                        {
+                                            "type": "tool_use",
+                                            "name": "AskUserQuestion",
+                                            "input": {
+                                                "questions": [{"question": "Choose deploy strategy?"}]
+                                            },
+                                        }
+                                    ],
+                                },
+                                "timestamp": t0 - 30_000,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "system",
+                                "subtype": "stop_hook_summary",
+                                "timestamp": t0 - 29_990,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 5. Codex thread whose async question turn is already completed/interrupted MUST NOT stay waiting
+            cp.codex_state_db.parent.mkdir(parents=True, exist_ok=True)
+            scon = sqlite3.connect(str(cp.codex_state_db))
+            hcon = sqlite3.connect(str(cp.codex_hist_db))
+            try:
+                scon.execute(
+                    """
+                    CREATE TABLE threads (
+                        id TEXT PRIMARY KEY, title TEXT, name TEXT, cwd TEXT,
+                        git_branch TEXT, first_user_message TEXT, preview TEXT,
+                        created_at_ms INTEGER, updated_at_ms INTEGER,
+                        created_at TEXT, updated_at TEXT, archived INTEGER,
+                        rollout_path TEXT
+                    )
+                    """
+                )
+                scon.execute(
+                    "INSERT INTO threads VALUES ('cx-aborted-q', 'Aborted Codex Q', '', '/tmp', 'main', 'hi', 'stopped', ?, ?, '', '', 0, '')",
+                    (t0 - 120_000, t0 - 60_000),
+                )
+                scon.commit()
+                hcon.execute(
+                    "CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, started_at INTEGER, completed_at INTEGER)"
+                )
+                hcon.execute(
+                    "CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT)"
+                )
+                hcon.execute(
+                    "INSERT INTO thread_turns VALUES ('cx-aborted-q', 'turn-1', 1, 'interrupted', ?, ?)",
+                    (t0 - 120_000, t0 - 60_000),
+                )
+                hcon.execute(
+                    "INSERT INTO thread_items VALUES ('cx-aborted-q', 'turn-1', 'q1', 5, ?, ?, 'agentMessage')",
+                    (
+                        t0 - 90_000,
+                        json.dumps({"questions": [{"title": "Proceed?"}]}),
+                    ),
+                )
+                hcon.commit()
+            finally:
+                scon.close()
+                hcon.close()
+
+            mon = live_mod.LiveMonitor(
+                paths=paths,
+                local_only=True,
+                collector_paths=cp,
+                now_ms_fn=lambda: clock[0],
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+            )
+
+            snap1 = mon.refresh(sync_icloud=False)
+            mid = snap1["machines"][0]["machine_id"]
+            cm1 = _find_tool(snap1, mid, "claude-magpie")
+            assert cm1 is not None
+            statuses1 = {s["session_id"]: s["status"] for s in cm1["sessions"]}
+            # stop_hook_summary must NOT falsely classify local_soft_focus as working;
+            # stale summary must NOT show; all 3 genuinely waiting sessions are waiting
+            self.assertEqual(statuses1.get("local_soft_focus"), "waiting")
+            self.assertEqual(statuses1.get("local_soft_ack"), "waiting")
+            self.assertEqual(statuses1.get("local_hard_ask"), "waiting")
+            self.assertNotIn("local_stale_pts", statuses1)
+            # Interrupted Codex turn with unanswered question must NOT be waiting
+            cx1 = _find_tool(snap1, mid, "codex")
+            assert cx1 is not None
+            self.assertEqual(cx1["sessions"], [])
+
+            # A. User views local_soft_focus directly inside Claude Magpie (updates lastFocusedAt >= lastTurnEdgeAt)
+            #    WITHOUT going through Vibe Session Hub -> soft waiting clears automatically!
+            soft_meta["lastFocusedAt"] = t0 - 10_000
+            soft_meta_path.write_text(json.dumps(soft_meta), encoding="utf-8")
+
+            snap2 = mon.refresh(sync_icloud=False)
+            cm2 = _find_tool(snap2, mid, "claude-magpie")
+            assert cm2 is not None
+            statuses2 = {s["session_id"]: s["status"] for s in cm2["sessions"]}
+            self.assertNotIn("local_soft_focus", statuses2)
+            self.assertEqual(statuses2.get("local_soft_ack"), "waiting")
+            self.assertEqual(statuses2.get("local_hard_ask"), "waiting")
+
+            # B. User opens local_soft_ack and local_hard_ask via Hub (ack_read):
+            #    soft waiting clears, while hard AskUserQuestion waiting MUST persist!
+            mon.ack_read(f"{mid}:claude-magpie:local_soft_ack")
+            mon.ack_read(f"{mid}:claude-magpie:local_hard_ask")
+            snap3 = mon.refresh(sync_icloud=False)
+            cm3 = _find_tool(snap3, mid, "claude-magpie")
+            assert cm3 is not None
+            statuses3 = {s["session_id"]: s["status"] for s in cm3["sessions"]}
+            self.assertNotIn("local_soft_ack", statuses3)
+            self.assertEqual(statuses3.get("local_hard_ask"), "waiting")
+
+            # C. User answers the AskUserQuestion in Claude Magpie and turn finishes -> hard waiting clears!
+            clock[0] = t0 + 30_000
+            with hard_jsonl.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"type": "user", "message": {"content": "Blue/green"}, "timestamp": t0 + 10_000})
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}]},
+                            "timestamp": t0 + 20_000,
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps({"type": "system", "subtype": "stop_hook_summary", "timestamp": t0 + 20_010})
+                    + "\n"
+                )
+            hard_meta["latestUserFrameAt"] = t0 + 10_000
+            hard_meta["lastTurnEdgeAt"] = t0 + 20_000
+            hard_meta["lastActivityAt"] = t0 + 20_010
+            hard_meta["lastFocusedAt"] = t0 + 25_000
+            hard_meta_path.write_text(json.dumps(hard_meta), encoding="utf-8")
+
+            snap4 = mon.refresh(sync_icloud=False)
+            cm4 = _find_tool(snap4, mid, "claude-magpie")
+            assert cm4 is not None
+            self.assertEqual(cm4["sessions"], [])
+
+            # D. Soft-waiting parent with an active working subagent: opening via Hub (ack_read)
+            #    clears the soft wait and preserves `working` status for the running subagent!
+            clock[0] = t0 + 60_000
+            now_d = clock[0]
+            (cp.claude_magpie_sessions_root / "local_soft_sub.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_soft_sub",
+                        "cliSessionId": "cli-soft-sub",
+                        "title": "Parent with background worker",
+                        "latestUserFrameAt": now_d - 90_000,
+                        "lastTurnEdgeAt": now_d - 40_000,
+                        "lastActivityAt": now_d - 40_000,
+                        "lastFocusedAt": now_d - 80_000,
+                        "turnWrapUp": {
+                            "description": "Kicked off background worker",
+                            "needsUser": "Anything else while worker runs?",
+                        },
+                        "isArchived": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (proj_dir / "cli-soft-sub.jsonl").write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Worker running."}]},
+                        "timestamp": now_d - 40_000,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sub_dir = proj_dir / "cli-soft-sub" / "subagents"
+            sub_dir.mkdir(parents=True)
+            sub_file = sub_dir / "agent-bg-1.jsonl"
+            sub_file.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "stop_reason": "tool_use",
+                            "content": [{"type": "tool_use", "name": "Bash"}],
+                        },
+                        "timestamp": now_d - 5_000,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sub_ts = (now_d - 5_000) / 1000.0
+            os.utime(sub_file, (sub_ts, sub_ts))
+
+            snap5 = mon.refresh(sync_icloud=False)
+            cm5 = _find_tool(snap5, mid, "claude-magpie")
+            assert cm5 is not None
+            self.assertEqual(len(cm5["sessions"]), 1)
+            self.assertEqual(cm5["sessions"][0]["session_id"], "local_soft_sub")
+            self.assertEqual(cm5["sessions"][0]["status"], "waiting")
+            self.assertEqual(cm5["sessions"][0]["active_subagent_count"], 1)
+
+            mon.ack_read(f"{mid}:claude-magpie:local_soft_sub")
+            snap6 = mon.refresh(sync_icloud=False)
+            cm6 = _find_tool(snap6, mid, "claude-magpie")
+            assert cm6 is not None
+            self.assertEqual(len(cm6["sessions"]), 1)
+            self.assertEqual(cm6["sessions"][0]["session_id"], "local_soft_sub")
+            self.assertEqual(cm6["sessions"][0]["status"], "working")
+            self.assertEqual(cm6["sessions"][0]["active_subagent_count"], 1)
+            self.assertEqual(cm6["sessions"][0]["attention_reason"], "")
 
 
 if __name__ == "__main__":
