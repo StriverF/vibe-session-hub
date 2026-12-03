@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
@@ -549,6 +550,52 @@ class TestWorkbenchPhase1(unittest.TestCase):
             self.assertEqual(len(cd_tool["sessions"]), 1)
             self.assertEqual(cd_tool["sessions"][0]["runtime_kind"], "cli")
             self.assertEqual(cd_tool["sessions"][0]["cli_tty"], "/dev/ttys004")
+
+    def test_antigravity_native_views_only_ack_the_matching_finished_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "summaries.db"
+            annotations = root / "annotations"
+            annotations.mkdir()
+            viewed = annotations / "first.pbtxt"
+            base = 1_800_000_000_000
+            prev, unread = {}, {}
+
+            def poll(delta):
+                rows = live_mod._collect_antigravity_live(
+                    db_paths=(db,), presence_dir=root / "presence", edge_prev=prev,
+                    edge_unread=unread, machine_id="m", machine_name="Mac", machine_type="mac",
+                    now_ms=base + delta, stale_working_ms=60_000,
+                    unread_window_ms=90_000, waiting_window_ms=90_000,
+                )
+                return {r["session_id"]: "unread" if r["has_unread"] else r["raw_status"] for r in rows}
+
+            with closing(sqlite3.connect(db)) as con:
+                con.execute("CREATE TABLE conversation_summaries (conversation_id, title, preview, "
+                            "workspace_uris, last_modified_time, status, killed)")
+                con.executemany("INSERT INTO conversation_summaries VALUES (?, '', '', '[]', ?, 'RUNNING', 0)",
+                                [(cid, base) for cid in ("first", "second")])
+                con.commit()
+                self.assertEqual(poll(0), {"first": "working", "second": "working"})
+                con.execute("UPDATE conversation_summaries SET status='IDLE', last_modified_time=?", (base + 800,))
+                con.commit()
+                # Native view after completion, before the monitor's next poll.
+                viewed.write_text('title:"Example" last_user_view_time:{seconds:1800000000 nanos:850000000}')
+                self.assertEqual(poll(1500), {"second": "unread"})
+                con.execute("UPDATE conversation_summaries SET status='RUNNING', last_modified_time=? "
+                            "WHERE conversation_id='first'", (base + 2000,))
+                con.commit()
+                self.assertEqual(poll(2100)["first"], "working")
+                con.execute("UPDATE conversation_summaries SET status='IDLE', last_modified_time=? "
+                            "WHERE conversation_id='first'", (base + 3000,))
+                con.commit()
+                self.assertEqual(poll(3100)["first"], "unread")  # Old receipt cannot hide a new result.
+                viewed.write_text('title:"last_user_view_time:{seconds:1800000010}" last_user_view_time:{')
+                self.assertEqual(poll(3200)["first"], "unread")  # Partial write / marker inside title.
+                viewed.write_text('last_user_view_time: {\n seconds: 1800000004\n}')
+                self.assertEqual(poll(4100), {"second": "unread"})  # No Hub open or new input.
+                viewed.unlink()
+                self.assertEqual(poll(4200), {"second": "unread"})  # No resurrection.
 
     def test_mark_done_auto_revive_and_cross_machine_icloud_hot_shard_sync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
