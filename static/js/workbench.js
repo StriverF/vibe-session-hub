@@ -64,6 +64,8 @@ let briefHoverShowTimer = null;
 let briefHoverHideTimer = null;
 let activeHoverKey = "";
 let activeHoverText = "";
+let sessionsByMachine = new Map();
+let lastCanvasHtml = null;
 
 function ensureBriefPopover() {
   if (briefPopoverEl) return briefPopoverEl;
@@ -185,6 +187,11 @@ function getAllActiveSessions(snapshot) {
 }
 
 function getMachineActiveSessions(machine) {
+  return sessionsByMachine.get(machine.machine_id) || [];
+}
+
+function orderMachineSessions(machine) {
+  const previous = new Map(getMachineActiveSessions(machine).map((s, index) => [s.uid, { status: s.status, index }]));
   const list = [];
   for (const tool of machine?.tools || []) {
     for (const s of tool.sessions || []) {
@@ -192,10 +199,14 @@ function getMachineActiveSessions(machine) {
     }
   }
   list.sort((a, b) => {
-    const pa = STATUS_PRIORITY[a.status] ?? 9;
-    const pb = STATUS_PRIORITY[b.status] ?? 9;
-    if (pa !== pb) return pa - pb;
-    return Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    const priority = (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9);
+    if (priority) return priority;
+    // New arrivals lead their group. Activity within a group keeps its place.
+    const oldA = previous?.get(a.uid);
+    const oldB = previous?.get(b.uid);
+    const rankA = oldA && oldA.status === a.status ? oldA.index : -1;
+    const rankB = oldB && oldB.status === b.status ? oldB.index : -1;
+    return rankA - rankB || Number(b.updated_at || 0) - Number(a.updated_at || 0);
   });
   return list;
 }
@@ -325,35 +336,26 @@ export function getWorkbenchTopbarSummaryText() {
   return parts.length ? parts.join(" · ") : "全部工具空闲可用";
 }
 
+function setTextIfChanged(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 function updateTopbarBadges() {
   const snap = state.workbench.snapshot;
   const s = snap?.summary || { waiting: 0, unread: 0, working: 0 };
 
   if (els.tabWorkbenchBadge) {
-    els.tabWorkbenchBadge.classList.remove(
-      "badge-waiting",
-      "badge-unread",
-      "badge-working"
-    );
-    if (s.waiting > 0) {
-      els.tabWorkbenchBadge.textContent = String(s.waiting);
-      els.tabWorkbenchBadge.classList.add("badge-waiting");
-      els.tabWorkbenchBadge.classList.remove("hidden");
-    } else if (s.unread > 0) {
-      els.tabWorkbenchBadge.textContent = String(s.unread);
-      els.tabWorkbenchBadge.classList.add("badge-unread");
-      els.tabWorkbenchBadge.classList.remove("hidden");
-    } else if (s.working > 0) {
-      els.tabWorkbenchBadge.textContent = String(s.working);
-      els.tabWorkbenchBadge.classList.add("badge-working");
-      els.tabWorkbenchBadge.classList.remove("hidden");
-    } else {
-      els.tabWorkbenchBadge.classList.add("hidden");
+    const badge = els.tabWorkbenchBadge;
+    const status = Object.keys(STATUS_PRIORITY).find((key) => s[key] > 0);
+    for (const key of Object.keys(STATUS_PRIORITY)) {
+      badge.classList.toggle(`badge-${key}`, status === key);
     }
+    badge.classList.toggle("hidden", !status);
+    if (status) setTextIfChanged(badge, String(s[status]));
   }
 
   if (state.activeTab === "workbench" && els.syncMeta) {
-    els.syncMeta.textContent = getWorkbenchTopbarSummaryText();
+    setTextIfChanged(els.syncMeta, getWorkbenchTopbarSummaryText());
   }
 
   if (els.workbenchSyncChip && els.workbenchSyncLabel) {
@@ -372,15 +374,15 @@ function updateTopbarBadges() {
       "is-lan-live",
       Boolean(state.workbench.sseConnected && lanPeers > 0)
     );
+    let label = "实时监控中 · 本机";
     if (!state.workbench.sseConnected) {
-      els.workbenchSyncLabel.textContent = "重连实时监控…";
+      label = "重连实时监控…";
     } else if (lanPeers > 0) {
-      els.workbenchSyncLabel.textContent = `⚡ 局域网直连 · ${lanPeers + 1} 台在线`;
+      label = `⚡ 局域网直连 · ${lanPeers + 1} 台在线`;
     } else if (totalMachines > 1) {
-      els.workbenchSyncLabel.textContent = `实时监控中 · ${onlineMachines}/${totalMachines} 台在线`;
-    } else {
-      els.workbenchSyncLabel.textContent = "实时监控中 · 本机";
+      label = `实时监控中 · ${onlineMachines}/${totalMachines} 台在线`;
     }
+    setTextIfChanged(els.workbenchSyncLabel, label);
   }
 }
 
@@ -653,30 +655,64 @@ function renderMachineIsland(machine) {
   `;
 }
 
-function renderWorkbenchCanvas() {
-  if (!els.workbenchList) return;
-  const prevScrollTop = els.workbenchList.scrollTop;
-  const snap = state.workbench.snapshot;
+// The canvas templates contain text leaves and element groups. Match repeated
+// cards and islands by ID so that updating a sibling preserves focus and images.
+function canvasKey(el) {
+  return el.dataset.wbUid || el.dataset.wbMachine || el.dataset.wbOpenTool ||
+    el.dataset.wbRemoteOpenTool || el.classList[0] || "";
+}
 
-  if (!snap) {
-    els.workbenchList.innerHTML = `<div class="wb-canvas-inner"><div class="empty-list">正在检测各电脑活跃 Agent 会话…</div></div>`;
-    return;
-  }
-
-  const parts = [];
-  const machines = Array.isArray(snap.machines) ? snap.machines : [];
-  if (machines.length > 0) {
-    for (const m of machines) {
-      parts.push(renderMachineIsland(m));
+function patchCanvasChildren(parent, template) {
+  let cursor = parent.firstElementChild;
+  for (const next of Array.from(template.children)) {
+    const key = canvasKey(next);
+    let current = cursor;
+    while (current && (current.tagName !== next.tagName || canvasKey(current) !== key)) {
+      current = current.nextElementSibling;
     }
-  } else {
-    parts.push(
-      `<div class="empty-list">暂无可展示的设备与工具，点击右上角「常用工具」配置。</div>`
-    );
+    if (!current) {
+      parent.insertBefore(next, cursor);
+      continue;
+    }
+    if (current !== cursor) {
+      if (parent.moveBefore) parent.moveBefore(current, cursor);
+      else parent.insertBefore(current, cursor);
+    }
+    cursor = current.nextElementSibling;
+    if (current.isEqualNode(next)) continue;
+    // A failed device image switches to a local SVG via a runtime CSS class.
+    if (current.dataset.deviceType && current.dataset.deviceType === next.dataset.deviceType) continue;
+    for (const name of current.getAttributeNames()) {
+      if (!next.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const attr of next.attributes) {
+      if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+    }
+    if (next.childElementCount) {
+      patchCanvasChildren(current, next);
+    } else if (current.childElementCount || current.textContent !== next.textContent) {
+      current.textContent = next.textContent;
+    }
   }
+  while (cursor) {
+    const stale = cursor;
+    cursor = cursor.nextElementSibling;
+    stale.remove();
+  }
+}
 
-  els.workbenchList.innerHTML = `<div class="wb-canvas-inner">${parts.join("")}</div>`;
-  els.workbenchList.scrollTop = prevScrollTop;
+function renderWorkbenchCanvas() {
+  const canvas = els.workbenchList?.firstElementChild;
+  if (!canvas) return;
+  const snap = state.workbench.snapshot;
+  const machines = Array.isArray(snap?.machines) ? snap.machines : [];
+  const html = machines.length ? machines.map(renderMachineIsland).join("") :
+    `<div class="empty-list">${snap ? "暂无可展示的设备与工具，点击右上角「常用工具」配置。" : "正在检测各电脑活跃 Agent 会话…"}</div>`;
+  if (html === lastCanvasHtml) return;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  patchCanvasChildren(canvas, template.content);
+  lastCanvasHtml = html;
 
   if (
     activeHoverKey &&
@@ -714,6 +750,8 @@ export function renderWorkbench() {
 
 export function applyLiveSnapshot(snap) {
   if (!snap || typeof snap !== "object") return;
+  const machines = Array.isArray(snap.machines) ? snap.machines : [];
+  sessionsByMachine = new Map(machines.map((m) => [m.machine_id, orderMachineSessions(m)]));
   state.workbench.snapshot = snap;
   state.workbench.loading = false;
   if (Array.isArray(snap.favorite_tools)) {
