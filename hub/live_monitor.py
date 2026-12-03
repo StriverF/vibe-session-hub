@@ -1516,6 +1516,29 @@ def _classify_antigravity_status(
     return "idle", None, ""
 
 
+def _antigravity_last_view_ms(db_path: Path, cid: str) -> int:
+    """Read the same conversation's native view receipt, never its transcript."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", cid):
+        return 0
+    path = db_path.parent / "annotations" / f"{cid}.pbtxt"
+    try:
+        with path.open("rb") as f:
+            data = f.read(16_385)
+    except OSError:
+        return 0
+    if len(data) > 16_384:
+        return 0
+    # Ignore quoted title text (including escapes) before looking for a field.
+    fields = re.sub(rb'"(?:\\.|[^"\\])*"', b'""', data)
+    stamp = re.search(rb"\blast_user_view_time\s*:\s*\{([^{}]*)\}", fields)
+    if not stamp:
+        return 0
+    seconds = re.fullmatch(rb"\s*seconds\s*:\s*(\d{1,12})(?:\s+nanos\s*:\s*(\d{1,9}))?\s*", stamp[1])
+    if not seconds:
+        return 0
+    return int(seconds[1]) * 1000 + int(seconds[2] or 0) // 1_000_000
+
+
 def _collect_antigravity_live(
     *,
     db_paths: tuple[Path, ...],
@@ -1625,14 +1648,20 @@ def _collect_antigravity_live(
             if raw_status in ("working", "waiting"):
                 edge_unread.pop(uid, None)
             elif prev_entry is not None and prev_entry[0] in ("working", "waiting"):
-                # Edge transition: working/waiting -> idle
-                edge_unread[uid] = max(updated_ms, now_ms)
+                # Prefer the client's completion update: a native view can happen
+                # after completion but before Hub observes this transition.
+                edge_unread[uid] = updated_ms if updated_ms > prev_entry[1] else now_ms
 
             has_unread = False
             unread_ts = edge_unread.get(uid)
             if unread_ts is not None:
-                if last_user_ms > unread_ts or (now_ms - unread_ts > unread_window_ms):
+                if (
+                    last_user_ms > unread_ts
+                    or now_ms - unread_ts > unread_window_ms
+                    or _antigravity_last_view_ms(db_path, cid) >= max(unread_ts, updated_ms)
+                ):
                     edge_unread.pop(uid, None)
+                    unread_ts = None
                 else:
                     has_unread = True
 
