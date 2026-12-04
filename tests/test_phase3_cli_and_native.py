@@ -426,6 +426,7 @@ let sampleJSON: [String: Any] = [
                             "title": "Confirm rate limit",
                             "status": "waiting",
                             "attention_reason": "Approve deployment?",
+                            "project_name": "euka-work1",
                             "status_since": 2000,
                             "updated_at": 2000,
                         ]
@@ -447,6 +448,7 @@ expect(parsed != nil, "parseLiveSnapshotBrief should succeed")
 expect(parsed!.waitingCount == 1 && parsed!.idleToolsCount == 3, "counts parsed")
 expect(parsed!.machines.count == 1 && parsed!.machines[0].tools.count == 2, "machines/tools parsed")
 expect(parsed!.allSessions.count == 1 && parsed!.allSessions[0].isLocal, "session deduped and inherited isLocal")
+expect(parsed!.allSessions[0].projectName == "euka-work1", "project_name parsed for session card")
 
 // 2. Single highest-priority badge presentation
 let presWaiting = computeStatusBarPresentation(snapshot: makeSnap(waiting: 2, unread: 3, working: 1))
@@ -571,6 +573,62 @@ let hPopulated = computePopoverHeight(snapshot: LiveSnapshotBrief(
 ))
 expect(hPopulated > hEmpty && hPopulated <= 540.0, "populated popover height scales within bounds")
 
+// 7. Refresh coordinator: only manual button clicks while popover is open animate the refresh icon
+var coord = SnapshotRefreshCoordinator()
+
+// Opening popover forces backend refresh WITHOUT spinning the manual refresh button
+let openPlan = coord.request(.popoverOpen, popoverShown: true)
+expect(openPlan.shouldStartFetch && openPlan.forceBackendRefresh && !openPlan.shouldShowSpinner, "popover open forces refresh silently")
+let openDone = coord.completeFetch(popoverShown: true)
+expect(openDone.followUpTrigger == nil && !openDone.shouldFinishSpinner, "popover open completion does not toggle spinner")
+
+// Lifecycle & session-action refreshes stay silent
+let lifePlan = coord.request(.lifecycle, popoverShown: true)
+expect(lifePlan.shouldStartFetch && lifePlan.forceBackendRefresh && !lifePlan.shouldShowSpinner, "lifecycle refresh stays silent")
+_ = coord.completeFetch(popoverShown: true)
+
+let actionPlan = coord.request(.sessionAction, popoverShown: true)
+expect(actionPlan.shouldStartFetch && actionPlan.forceBackendRefresh && !actionPlan.shouldShowSpinner, "session action refresh stays silent")
+_ = coord.completeFetch(popoverShown: true)
+
+// Background poll does not force backend refresh or spin
+let bgPlan = coord.request(.backgroundPoll, popoverShown: true)
+expect(bgPlan.shouldStartFetch && !bgPlan.forceBackendRefresh && !bgPlan.shouldShowSpinner, "background poll stays silent and non-forced")
+
+// Manual click while background poll is in flight shows spinner immediately and queues forced follow-up
+let queuedManual = coord.request(.manualButton, popoverShown: true)
+expect(!queuedManual.shouldStartFetch && queuedManual.shouldShowSpinner, "manual click during background poll starts spinner and queues follow-up")
+let bgDoneWithFollowUp = coord.completeFetch(popoverShown: true)
+expect(bgDoneWithFollowUp.followUpTrigger == .manualButton && !bgDoneWithFollowUp.shouldFinishSpinner, "background poll hands off to queued manual refresh")
+
+let followUpStart = coord.request(.manualButton, popoverShown: true)
+expect(followUpStart.shouldStartFetch && followUpStart.forceBackendRefresh && followUpStart.shouldShowSpinner, "queued manual refresh executes with spinner")
+let manualDone = coord.completeFetch(popoverShown: true)
+expect(manualDone.followUpTrigger == nil && manualDone.shouldFinishSpinner, "manual refresh finishes spinner on completion")
+
+// Manual refresh while a silent session action is queued finishes spinner once manual request ends
+let manualStart2 = coord.request(.manualButton, popoverShown: true)
+expect(manualStart2.shouldStartFetch && manualStart2.shouldShowSpinner, "manual click starts spinner")
+let queuedSilent = coord.request(.sessionAction, popoverShown: true)
+expect(!queuedSilent.shouldStartFetch && !queuedSilent.shouldShowSpinner, "queued session action stays silent")
+let manualDoneWithSilentFollowUp = coord.completeFetch(popoverShown: true)
+expect(manualDoneWithSilentFollowUp.followUpTrigger == .popoverOpen && manualDoneWithSilentFollowUp.shouldFinishSpinner, "manual spinner stops before silent follow-up")
+let silentFollowUpStart = coord.request(.popoverOpen, popoverShown: true)
+expect(silentFollowUpStart.shouldStartFetch && !silentFollowUpStart.shouldShowSpinner, "silent follow-up runs without spinner")
+_ = coord.completeFetch(popoverShown: true)
+
+// Closing popover mid-manual-refresh clears spinner state cleanly
+let manualStart3 = coord.request(.manualButton, popoverShown: true)
+expect(manualStart3.shouldStartFetch && manualStart3.shouldShowSpinner, "manual refresh starts spinner before close")
+coord.resetSpinnerForHiddenPopover()
+let closedDone = coord.completeFetch(popoverShown: false)
+expect(closedDone.followUpTrigger == nil && !closedDone.shouldFinishSpinner, "closed popover completion leaves spinner cleared")
+
+// Manual trigger when popover is hidden never starts spinner
+let hiddenManual = coord.request(.manualButton, popoverShown: false)
+expect(hiddenManual.shouldStartFetch && hiddenManual.forceBackendRefresh && !hiddenManual.shouldShowSpinner, "hidden popover never spins")
+_ = coord.completeFetch(popoverShown: false)
+
 print("STATUS_BAR_LOGIC_TESTS_OK")
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +684,9 @@ print("STATUS_BAR_LOGIC_TESTS_OK")
         )
         self.assertIn("NSPopover", ctrl_text)
         self.assertNotIn(".systemRed", ctrl_text)
+        self.assertNotIn("repeatForever", pop_text)
+        self.assertIn("pollSnapshotAsync(trigger: .popoverOpen)", ctrl_text)
+        self.assertIn("refreshNow(userInitiated: true)", ctrl_text)
         for noisy_ball in ("🔴", "🟠", "🔵", "🟢"):
             self.assertNotIn(noisy_ball, ctrl_text)
             self.assertNotIn(noisy_ball, pop_text)

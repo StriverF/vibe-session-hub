@@ -2587,12 +2587,50 @@ mark {
   word-break: break-word;
 }
 
+.wb-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: -3px;
+  min-width: 0;
+}
+
+.wb-project-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 7.5px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+}
+
+.wb-project-icon {
+  width: 11.5px;
+  height: 11.5px;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.wb-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .wb-card-brief {
   margin: 0;
   padding: 0;
   font-size: 12.5px;
   line-height: 1.55;
-  min-height: calc(1.55em * 3);
+  min-height: calc(1.55em * 2);
   color: var(--text-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 3;

@@ -25,6 +25,7 @@ struct LiveSessionBrief: Equatable, Identifiable {
     let cliTerminal: String
     let cliTty: String
     let cwd: String
+    let projectName: String
     let summary: String
 
     var id: String { uid }
@@ -47,7 +48,8 @@ struct LiveSessionBrief: Equatable, Identifiable {
         cliTerminal: String,
         cliTty: String,
         cwd: String,
-        summary: String = ""
+        summary: String = "",
+        projectName: String = ""
     ) {
         self.uid = uid
         self.sessionId = sessionId
@@ -66,6 +68,7 @@ struct LiveSessionBrief: Equatable, Identifiable {
         self.cliTerminal = cliTerminal
         self.cliTty = cliTty
         self.cwd = cwd
+        self.projectName = projectName
         self.summary = summary
     }
 }
@@ -204,6 +207,7 @@ func parseLiveSessionBrief(
     let cliTerminal = stringValue(dict["cli_terminal"])
     let cliTty = stringValue(dict["cli_tty"])
     let cwd = stringValue(dict["cwd"])
+    let projectName = stringValue(dict["project_name"]).trimmingCharacters(in: .whitespacesAndNewlines)
 
     return LiveSessionBrief(
         uid: uid,
@@ -223,7 +227,8 @@ func parseLiveSessionBrief(
         cliTerminal: cliTerminal,
         cliTty: cliTty,
         cwd: cwd,
-        summary: summary
+        summary: summary,
+        projectName: projectName
     )
 }
 
@@ -518,6 +523,99 @@ func computePopoverHeight(
         }
     }
     return min(maxHeight, max(minHeight, height))
+}
+
+enum SnapshotRefreshTrigger: Equatable {
+    case backgroundPoll
+    case popoverOpen
+    case lifecycle
+    case sessionAction
+    case manualButton
+
+    var forceBackendRefresh: Bool {
+        switch self {
+        case .backgroundPoll:
+            return false
+        case .popoverOpen, .lifecycle, .sessionAction, .manualButton:
+            return true
+        }
+    }
+
+    var shouldAnimateButton: Bool {
+        self == .manualButton
+    }
+}
+
+struct SnapshotRefreshStartPlan: Equatable {
+    let shouldStartFetch: Bool
+    let forceBackendRefresh: Bool
+    let shouldShowSpinner: Bool
+}
+
+struct SnapshotRefreshCompletionPlan: Equatable {
+    let followUpTrigger: SnapshotRefreshTrigger?
+    let shouldFinishSpinner: Bool
+}
+
+struct SnapshotRefreshCoordinator {
+    private(set) var isFetching: Bool = false
+    private(set) var activeShowsSpinner: Bool = false
+    private var pendingForceRefresh: Bool = false
+    private var pendingManualSpinner: Bool = false
+
+    mutating func request(_ trigger: SnapshotRefreshTrigger, popoverShown: Bool) -> SnapshotRefreshStartPlan {
+        let wantsSpinner = trigger.shouldAnimateButton && popoverShown
+        if isFetching {
+            if trigger.forceBackendRefresh {
+                pendingForceRefresh = true
+            }
+            if wantsSpinner {
+                pendingManualSpinner = true
+                activeShowsSpinner = true
+            }
+            return SnapshotRefreshStartPlan(
+                shouldStartFetch: false,
+                forceBackendRefresh: false,
+                shouldShowSpinner: wantsSpinner
+            )
+        }
+
+        isFetching = true
+        activeShowsSpinner = wantsSpinner
+        return SnapshotRefreshStartPlan(
+            shouldStartFetch: true,
+            forceBackendRefresh: trigger.forceBackendRefresh,
+            shouldShowSpinner: wantsSpinner
+        )
+    }
+
+    mutating func completeFetch(popoverShown: Bool) -> SnapshotRefreshCompletionPlan {
+        isFetching = false
+        let hadSpinner = activeShowsSpinner
+        let needsFollowUpForce = pendingForceRefresh
+        let needsFollowUpSpinner = pendingManualSpinner && popoverShown
+        pendingForceRefresh = false
+        pendingManualSpinner = false
+        activeShowsSpinner = false
+
+        if needsFollowUpForce {
+            let followUp: SnapshotRefreshTrigger = needsFollowUpSpinner ? .manualButton : .popoverOpen
+            return SnapshotRefreshCompletionPlan(
+                followUpTrigger: followUp,
+                shouldFinishSpinner: hadSpinner && !needsFollowUpSpinner
+            )
+        }
+
+        return SnapshotRefreshCompletionPlan(
+            followUpTrigger: nil,
+            shouldFinishSpinner: hadSpinner
+        )
+    }
+
+    mutating func resetSpinnerForHiddenPopover() {
+        pendingManualSpinner = false
+        activeShowsSpinner = false
+    }
 }
 
 struct NotificationPlanner {

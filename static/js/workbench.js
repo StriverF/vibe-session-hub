@@ -253,6 +253,33 @@ function cleanCardBrief(raw) {
   return text;
 }
 
+function isScratchWorkspacePath(raw) {
+  const norm = String(raw || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!norm || norm === "/" || norm === "~") return true;
+  const lower = norm.toLowerCase();
+  if (lower.includes("/scratch-workspaces/") || lower.endsWith("/scratch-workspaces")) return true;
+  if (lower.includes("/library/application support/") || lower.includes("/library/caches/")) return true;
+  if (
+    lower === "/tmp" ||
+    lower === "/private/tmp" ||
+    lower.startsWith("/tmp/") ||
+    lower.startsWith("/private/tmp/") ||
+    lower.startsWith("/var/folders/") ||
+    lower.startsWith("/private/var/folders/")
+  ) {
+    return true;
+  }
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length === 2 && (parts[0].toLowerCase() === "users" || parts[0].toLowerCase() === "home")) {
+    return true;
+  }
+  return false;
+}
+
+function getSessionProjectLabel(session) {
+  return cleanCardBrief(session?.project_name || "");
+}
+
 function buildCardBrief(session) {
   const titleNorm = cleanCardBrief(session.title || "").toLowerCase();
   if (session.status === "waiting") {
@@ -274,15 +301,23 @@ function buildCardBrief(session) {
     }
   }
 
-  const folder = session.cwd ? shortenPath(session.cwd) : "";
+  const projectLabel = getSessionProjectLabel(session);
+  const hasRealCwd = session.cwd && !isScratchWorkspacePath(session.cwd);
+  const folder = hasRealCwd ? shortenPath(session.cwd) : "";
   if (session.status === "unread") {
     return {
-      text: folder ? `工作区 ${folder} · 本轮已跑完，点击查看结果` : "本轮任务已完成，点击回到会话查看结果",
+      text:
+        !projectLabel && folder
+          ? `工作区 ${folder} · 本轮已跑完，点击查看结果`
+          : "本轮任务已完成，点击回到会话查看结果",
       isWaiting: false,
     };
   }
   return {
-    text: folder ? `工作区 ${folder} · 正在处理任务…` : `正在 ${session.tool_label || "Agent"} 中执行任务…`,
+    text:
+      !projectLabel && folder
+        ? `工作区 ${folder} · 正在处理任务…`
+        : `正在 ${session.tool_label || "Agent"} 中执行任务…`,
     isWaiting: false,
   };
 }
@@ -445,9 +480,26 @@ function renderSessionCard(session) {
     session.runtime_kind === "cli"
       ? `<span class="wb-mini-tag wb-cli-tag">${escapeHtml(session.cli_terminal ? `CLI · ${session.cli_terminal}` : "CLI")}</span>`
       : "";
+  const projectLabel = getSessionProjectLabel(session);
+  const projectTitle =
+    session.cwd && !isScratchWorkspacePath(session.cwd)
+      ? `环境 / 工作区：${shortenPath(session.cwd)}`
+      : `环境 / 项目：${projectLabel}`;
+  const projectBadge = projectLabel
+    ? `<span class="wb-project-tag" title="${escapeHtml(projectTitle)}">
+        <svg class="wb-project-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.25 4.25C2.25 3.56 2.81 3 3.5 3H6.15C6.53 3 6.89 3.17 7.13 3.47L7.9 4.42C8.02 4.57 8.2 4.65 8.39 4.65H12.5C13.19 4.65 13.75 5.21 13.75 5.9V11.75C13.75 12.44 13.19 13 12.5 13H3.5C2.81 13 2.25 12.44 2.25 11.75V4.25Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+        </svg>
+        <span class="wb-project-name">${escapeHtml(projectLabel)}</span>
+      </span>`
+    : "";
   const prBadge =
     session.prs && session.prs.length
       ? `<span class="pr-pill">PR #${escapeHtml(session.prs[0].number)}</span>`
+      : "";
+  const metaRow =
+    projectBadge || prBadge
+      ? `<div class="wb-card-meta">${projectBadge}${prBadge}</div>`
       : "";
 
   return `
@@ -460,7 +512,6 @@ function renderSessionCard(session) {
           ${renderToolLogo(session.tool, "tool-logo-md")}
           <span class="wb-card-tool-name">${escapeHtml(session.tool_label)}</span>
           ${cliBadge}
-          ${prBadge}
         </div>
         <span class="wb-card-status ${meta.cls}">
           <span class="wb-dot dot-${escapeHtml(session.status)}" aria-hidden="true"></span>
@@ -475,6 +526,8 @@ function renderSessionCard(session) {
         data-wb-hover-key="${escapeHtml(session.uid)}:title"
         data-wb-full-text="${escapeHtml(session.title)}"
       >${escapeHtml(session.title)}</h3>
+
+      ${metaRow}
 
       <p
         class="wb-card-brief ${brief.isWaiting ? "is-waiting" : ""}"

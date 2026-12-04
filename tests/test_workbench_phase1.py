@@ -1567,6 +1567,203 @@ class TestWorkbenchPhase1(unittest.TestCase):
             self.assertEqual(cm6["sessions"][0]["active_subagent_count"], 1)
             self.assertEqual(cm6["sessions"][0]["attention_reason"], "")
 
+    def test_project_and_environment_names_for_claude_codex_worktrees_and_remote_shards(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t0 = 1_800_000_000_000
+            paths = config_mod.HubPaths.from_state_dir(
+                root / "state", icloud_root=root / "no-icloud"
+            )
+            cp = _make_empty_collector_paths(root / "clients")
+            cp.claude_magpie_sessions_root.mkdir(parents=True)
+            cp.claude_magpie_projects_root.mkdir(parents=True)
+
+            # Claude presets file next to claude-code-sessions
+            (cp.claude_magpie_sessions_root.parent / "ccd-session-presets.json").write_text(
+                json.dumps(
+                    {
+                        "byAccount": {
+                            "acc-1": {
+                                "presets": [
+                                    {
+                                        "id": "env-euka-1",
+                                        "name": "euka-work1",
+                                        "target": {
+                                            "kind": "local",
+                                            "cwd": "/Users/dev/EukaWrok/projects/euka",
+                                        },
+                                    },
+                                    {
+                                        "id": "env-velodash",
+                                        "name": "VeloDash",
+                                        "target": {
+                                            "kind": "local",
+                                            "cwd": "/Users/dev/VeloWrok/velo_dash",
+                                        },
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Claude session matched by startedFromEnvironmentId -> euka-work1
+            (cp.claude_magpie_sessions_root / "local_env_id.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_env_id",
+                        "title": "Preset by env id",
+                        "startedFromEnvironmentId": "env-euka-1",
+                        "cwd": "/Users/dev/EukaWrok/projects/euka",
+                        "latestUserFrameAt": t0 - 15_000,
+                        "lastActivityAt": t0 - 5_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 2. Claude session matched by preset cwd fallback -> VeloDash
+            (cp.claude_magpie_sessions_root / "local_env_cwd.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_env_cwd",
+                        "title": "Preset by cwd",
+                        "cwd": "/Users/dev/VeloWrok/velo_dash/",
+                        "latestUserFrameAt": t0 - 20_000,
+                        "lastActivityAt": t0 - 6_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 3. Claude scratch workspace must NOT expose ugly UUID/scratch folder name
+            (cp.claude_magpie_sessions_root / "local_scratch.json").write_text(
+                json.dumps(
+                    {
+                        "sessionId": "local_scratch",
+                        "title": "Quick scratch note",
+                        "envScopeId": "builtin_local",
+                        "cwd": "/Users/dev/Library/Application Support/Claude-Magpie-3p/scratch-workspaces/b4ca3a42-06e7-4971-b90d-f33b3b4196c8/scratch-2026-12-03-81fd5f",
+                        "latestUserFrameAt": t0 - 10_000,
+                        "lastActivityAt": t0 - 3_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 4. Codex project assignments + projectless threads
+            cp.codex_state_db.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(cp.codex_state_db))
+            con.execute(
+                """
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, title TEXT, name TEXT, cwd TEXT,
+                    git_branch TEXT, first_user_message TEXT, preview TEXT,
+                    created_at_ms INTEGER, updated_at_ms INTEGER,
+                    created_at TEXT, updated_at TEXT, archived INTEGER,
+                    rollout_path TEXT, source TEXT, thread_source TEXT,
+                    attached_thread_parent_id TEXT, agent_nickname TEXT
+                )
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO threads VALUES
+                ('codex-assigned', 'Assigned codex task', 'Assigned codex task', '/Users/dev/EukaWrok/projects/euka', 'main', 'Fix billing', 'Done!', ?, ?, '', '', 0, '', 'desktop', 'user', '', ''),
+                ('codex-projectless', 'Projectless codex chat', 'Projectless codex chat', '/Users/dev/Documents/Codex', '', 'Quick question', 'Answered', ?, ?, '', '', 0, '', 'desktop', 'user', '', '')
+                """,
+                (t0 - 20_000, t0 - 4_000, t0 - 20_000, t0 - 4_000),
+            )
+            con.commit()
+            con.close()
+
+            cp.codex_global_state.write_text(
+                json.dumps(
+                    {
+                        "electron-thread-read-state-v1": {
+                            "unreadByIdentity": {
+                                "acct": {"local": ["codex-assigned", "codex-projectless"]}
+                            }
+                        },
+                        "local-projects": {
+                            "proj-euka": {
+                                "id": "proj-euka",
+                                "name": "euka-codex",
+                                "rootPaths": ["/Users/dev/EukaWrok/projects/euka"],
+                            }
+                        },
+                        "thread-project-assignments": {
+                            "codex-assigned": {
+                                "projectKind": "local",
+                                "projectId": "proj-euka",
+                            }
+                        },
+                        "projectless-thread-ids": ["codex-projectless"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mon = live_mod.LiveMonitor(
+                paths=paths,
+                local_only=True,
+                collector_paths=cp,
+                now_ms_fn=lambda: t0,
+                ps_provider=lambda: [],
+                cwd_resolver=lambda pids: {},
+            )
+            snap = mon.refresh(sync_icloud=False)
+            mid = snap["machines"][0]["machine_id"]
+
+            cm = _find_tool(snap, mid, "claude-magpie")
+            assert cm is not None
+            cm_by_id = {s["session_id"]: s for s in cm["sessions"]}
+            self.assertEqual(cm_by_id["local_env_id"]["project_name"], "euka-work1")
+            self.assertEqual(cm_by_id["local_env_cwd"]["project_name"], "VeloDash")
+            self.assertEqual(cm_by_id["local_scratch"]["project_name"], "")
+
+            cx = _find_tool(snap, mid, "codex")
+            assert cx is not None
+            cx_by_id = {s["session_id"]: s for s in cx["sessions"]}
+            self.assertEqual(cx_by_id["codex-assigned"]["project_name"], "euka-codex")
+            self.assertEqual(cx_by_id["codex-projectless"]["project_name"], "")
+
+            # 5. Worktree & remote legacy shard fallback derivation
+            self.assertEqual(
+                live_mod._derive_project_name_from_cwd(
+                    "/Users/dev/EukaWork/worktrees/gemini/work2/euka"
+                ),
+                "work2/euka",
+            )
+            self.assertEqual(
+                live_mod._derive_project_name_from_cwd(
+                    "/Volumes/Alan/VeloVideo/正杰AI博主"
+                ),
+                "正杰AI博主",
+            )
+            self.assertEqual(
+                live_mod._derive_project_name_from_cwd("/Users/dev"),
+                "",
+            )
+
+            legacy_remote = live_mod._finalize_effective_status(
+                {
+                    "uid": "remote:antigravity:s1",
+                    "raw_status": "idle",
+                    "has_unread": True,
+                    "updated_at": t0,
+                    "status_since": t0,
+                    "title": "Remote task",
+                    "cwd": "/Users/dev/EukaWork/worktrees/gemini/work2/euka",
+                },
+                merged_done_marks={},
+                merged_read_acks={},
+            )
+            assert legacy_remote is not None
+            self.assertEqual(legacy_remote["project_name"], "work2/euka")
+
 
 if __name__ == "__main__":
     unittest.main()
