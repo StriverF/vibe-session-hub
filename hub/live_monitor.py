@@ -452,6 +452,116 @@ def _inspect_claude_jsonl_tail(
     return {"mtime_ms": mtime_ms}
 
 
+_SCRATCH_AGENT_DIRS = frozenset(
+    {"claude", "codex", "cursor", "gemini", "antigravity", "windsurf"}
+)
+
+
+def _normalize_workspace_path(raw: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return text
+
+
+def _is_scratch_workspace_path(raw: str) -> bool:
+    norm = _normalize_workspace_path(raw)
+    if not norm or norm in ("/", "~"):
+        return True
+    lower = norm.lower()
+    if "/scratch-workspaces/" in lower or lower.endswith("/scratch-workspaces"):
+        return True
+    if "/library/application support/" in lower or "/library/caches/" in lower:
+        return True
+    if lower in ("/tmp", "/private/tmp") or lower.startswith(
+        ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+    ):
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) == 2 and parts[0].lower() in ("users", "home"):
+        return True
+    if (
+        len(parts) >= 2
+        and parts[-1].lower().startswith("scratch-")
+        and len(parts[-2]) >= 32
+    ):
+        return True
+    return False
+
+
+def _derive_project_name_from_cwd(raw: str) -> str:
+    norm = _normalize_workspace_path(raw)
+    if _is_scratch_workspace_path(norm):
+        return ""
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return ""
+
+    wt_idx = -1
+    for idx, part in enumerate(parts):
+        if part.lower() == "worktrees":
+            wt_idx = idx
+    if wt_idx >= 0:
+        after = parts[wt_idx + 1 :]
+        if after:
+            if len(after) >= 2 and after[0].lower() in _SCRATCH_AGENT_DIRS:
+                after = after[1:]
+            if len(after) >= 2:
+                return clean_text(f"{after[-2]}/{after[-1]}")[:48]
+            if wt_idx >= 2 and parts[wt_idx - 1].startswith("."):
+                parent_repo = parts[wt_idx - 2]
+                if parent_repo.lower() not in ("users", "home", "volumes"):
+                    return clean_text(f"{parent_repo}/{after[0]}")[:48]
+            return clean_text(after[0])[:48]
+
+    return clean_text(parts[-1])[:48]
+
+
+def _load_claude_session_presets(
+    sessions_root: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Read Claude Desktop / Magpie `ccd-session-presets.json` strictly read-only."""
+    presets_file = sessions_root.parent / "ccd-session-presets.json"
+    if not presets_file.is_file():
+        return {}, {}
+    try:
+        data = json.loads(presets_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, {}
+    if not isinstance(data, dict):
+        return {}, {}
+
+    preset_entries: list[dict[str, Any]] = []
+    top_presets = data.get("presets")
+    if isinstance(top_presets, list):
+        preset_entries.extend(p for p in top_presets if isinstance(p, dict))
+    by_account = data.get("byAccount")
+    if isinstance(by_account, dict):
+        for acc_val in by_account.values():
+            if isinstance(acc_val, dict) and isinstance(acc_val.get("presets"), list):
+                preset_entries.extend(
+                    p for p in acc_val["presets"] if isinstance(p, dict)
+                )
+
+    by_id: dict[str, str] = {}
+    by_cwd: dict[str, str] = {}
+    for preset in preset_entries:
+        name = clean_text(str(preset.get("name") or ""))[:48]
+        if not name:
+            continue
+        pid = str(preset.get("id") or "").strip()
+        if pid:
+            by_id[pid] = name
+        target = preset.get("target")
+        if isinstance(target, dict):
+            tcwd = _normalize_workspace_path(str(target.get("cwd") or ""))
+            if tcwd and not _is_scratch_workspace_path(tcwd):
+                by_cwd[tcwd] = name
+    return by_id, by_cwd
+
+
 def _collect_claude_family_live(
     *,
     tool_id: str,
@@ -469,6 +579,7 @@ def _collect_claude_family_live(
     if not sessions_root.exists():
         return []
 
+    presets_by_id, presets_by_cwd = _load_claude_session_presets(sessions_root)
     jsonl_index: dict[str, Path] | None = None
 
     def _get_jsonl(cid: str) -> Path | None:
@@ -688,6 +799,27 @@ def _collect_claude_family_live(
             if isinstance(anchors, list) and anchors and isinstance(anchors[0], dict):
                 cwd = str(anchors[0].get("gitRoot") or "")
 
+        project_name = ""
+        for env_key in (
+            str(meta.get("startedFromEnvironmentId") or "").strip(),
+            str(meta.get("envScopeId") or "").strip(),
+        ):
+            if env_key and env_key in presets_by_id:
+                project_name = presets_by_id[env_key]
+                break
+        if not project_name:
+            for cand_cwd in (
+                str(meta.get("originCwd") or ""),
+                str(meta.get("cwd") or ""),
+                cwd,
+            ):
+                norm_cand = _normalize_workspace_path(cand_cwd)
+                if norm_cand and norm_cand in presets_by_cwd:
+                    project_name = presets_by_cwd[norm_cand]
+                    break
+        if not project_name:
+            project_name = _derive_project_name_from_cwd(cwd)
+
         records.append(
             {
                 "uid": f"{machine_id}:{tool_id}:{session_id}",
@@ -707,6 +839,7 @@ def _collect_claude_family_live(
                 "updated_at": int(updated_at or 0),
                 "created_at": int(created_at or 0),
                 "cwd": cwd,
+                "project_name": project_name,
                 "branches": sorted(branches_set),
                 "prs": prs,
                 "first_prompt": first_prompt,
@@ -821,8 +954,12 @@ def _collect_codex_live(
         except OSError:
             pass
 
-    # 2. Read electron global unread state
+    # 2. Read electron global unread state & project assignments
     unread_ids: set[str] = set()
+    codex_project_by_id: dict[str, str] = {}
+    codex_project_by_root: dict[str, str] = {}
+    codex_thread_project: dict[str, str] = {}
+    codex_projectless_ids: set[str] = set()
     if global_state_path.is_file():
         try:
             gdata = json.loads(global_state_path.read_text(encoding="utf-8"))
@@ -841,6 +978,36 @@ def _collect_codex_live(
                             for item in bucket:
                                 if isinstance(item, str) and item.strip():
                                     unread_ids.add(item.strip())
+
+            local_projects = gdata.get("local-projects")
+            if isinstance(local_projects, dict):
+                for pid_key, pobj in local_projects.items():
+                    if not isinstance(pobj, dict):
+                        continue
+                    pname = clean_text(str(pobj.get("name") or ""))[:48]
+                    pid = str(pobj.get("id") or pid_key or "").strip()
+                    if pid and pname:
+                        codex_project_by_id[pid] = pname
+                    roots = pobj.get("rootPaths")
+                    if isinstance(roots, list) and pname:
+                        for rp in roots:
+                            norm_rp = _normalize_workspace_path(str(rp or ""))
+                            if norm_rp and not _is_scratch_workspace_path(norm_rp):
+                                codex_project_by_root[norm_rp] = pname
+
+            assignments = gdata.get("thread-project-assignments")
+            if isinstance(assignments, dict):
+                for th_id, assign in assignments.items():
+                    if isinstance(assign, dict):
+                        apid = str(assign.get("projectId") or "").strip()
+                        if th_id and apid:
+                            codex_thread_project[str(th_id)] = apid
+
+            projless = gdata.get("projectless-thread-ids")
+            if isinstance(projless, list):
+                for item in projless:
+                    if isinstance(item, str) and item.strip():
+                        codex_projectless_ids.add(item.strip())
         except Exception:
             pass
 
@@ -1204,6 +1371,18 @@ def _collect_codex_live(
         branches = [branch] if branch and branch != "HEAD" else []
         prs = merge_prs(extract_prs_from_raw(f"{title} {first_msg} {preview}"))
 
+        row_cwd = str(row["cwd"] or "")
+        project_name = ""
+        assigned_pid = codex_thread_project.get(tid, "")
+        if assigned_pid and assigned_pid in codex_project_by_id:
+            project_name = codex_project_by_id[assigned_pid]
+        if not project_name and tid not in codex_projectless_ids:
+            norm_row_cwd = _normalize_workspace_path(row_cwd)
+            if norm_row_cwd and norm_row_cwd in codex_project_by_root:
+                project_name = codex_project_by_root[norm_row_cwd]
+        if not project_name and tid not in codex_projectless_ids:
+            project_name = _derive_project_name_from_cwd(row_cwd)
+
         records.append(
             {
                 "uid": f"{machine_id}:codex:{tid}",
@@ -1221,7 +1400,8 @@ def _collect_codex_live(
                 "status_since": info["status_since"],
                 "updated_at": info["updated_ms"],
                 "created_at": info["created_ms"],
-                "cwd": str(row["cwd"] or ""),
+                "cwd": row_cwd,
+                "project_name": project_name,
                 "branches": branches,
                 "prs": prs,
                 "first_prompt": first_msg,
@@ -1442,6 +1622,7 @@ def _collect_cursor_live(
                 "updated_at": updated_ms,
                 "created_at": created_ms,
                 "cwd": cwd,
+                "project_name": _derive_project_name_from_cwd(cwd),
                 "branches": sorted(branches),
                 "prs": prs,
                 "first_prompt": first_prompt,
@@ -1685,6 +1866,7 @@ def _collect_antigravity_live(
                     )
                 continue
 
+            ag_cwd = _extract_antigravity_cwd(str(row["workspace_uris"] or ""))
             parent_candidates.append(
                 {
                     "uid": uid,
@@ -1702,7 +1884,8 @@ def _collect_antigravity_live(
                     "status_since": int(unread_ts or updated_ms),
                     "updated_at": updated_ms,
                     "created_at": updated_ms,
-                    "cwd": _extract_antigravity_cwd(str(row["workspace_uris"] or "")),
+                    "cwd": ag_cwd,
+                    "project_name": _derive_project_name_from_cwd(ag_cwd),
                     "branches": [],
                     "prs": merge_prs(extract_prs_from_raw(f"{title} {summary}")),
                     "first_prompt": "",
@@ -1933,6 +2116,7 @@ def _collect_cli_terminal_live(
                 "updated_at": updated_at,
                 "created_at": created_at,
                 "cwd": cwd,
+                "project_name": _derive_project_name_from_cwd(cwd),
                 "branches": [],
                 "prs": [],
                 "first_prompt": "",
@@ -2054,6 +2238,10 @@ def _finalize_effective_status(
         out["first_prompt"] = _sanitize_live_text(str(out["first_prompt"]))[:MAX_SNIPPET_CHARS]
     if out.get("attention_reason"):
         out["attention_reason"] = _sanitize_live_text(str(out["attention_reason"]))[:MAX_SNIPPET_CHARS]
+    if "project_name" in out:
+        out["project_name"] = _sanitize_live_text(str(out.get("project_name") or ""))[:48]
+    else:
+        out["project_name"] = _derive_project_name_from_cwd(str(out.get("cwd") or ""))
     return out
 
 

@@ -26,7 +26,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
     )
     private var notificationCenterConfigured = false
     private var hasRequestedNotificationAuth = false
-    private var isFetchingSnapshot = false
+    private var refreshCoordinator = SnapshotRefreshCoordinator()
+    private var manualRefreshStartedAt: Date?
+    private var manualRefreshStopWorkItem: DispatchWorkItem?
     private var isStopped = false
 
     private static var supportsUserNotifications: Bool {
@@ -70,6 +72,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
 
     func stop() {
         isStopped = true
+        stopManualRefreshSpinnerImmediately()
         closePopover()
         pollTimer?.invalidate()
         pollTimer = nil
@@ -79,9 +82,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
         }
     }
 
-    func refreshNow() {
+    func refreshNow(userInitiated: Bool = false) {
         fetchPreferencesAsync()
-        pollSnapshotAsync(forceRefresh: true)
+        pollSnapshotAsync(trigger: userInitiated ? .manualButton : .lifecycle)
     }
 
     // MARK: - Popover & Status Item Setup
@@ -104,7 +107,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
             )
         }
         popoverModel.onRefresh = { [weak self] in
-            self?.refreshNow()
+            self?.refreshNow(userInitiated: true)
         }
         popoverModel.onShowNotificationMenu = { [weak self] in
             self?.showNotificationSettingsMenu()
@@ -231,11 +234,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
         installDismissMonitors()
 
         fetchPreferencesAsync()
-        pollSnapshotAsync(forceRefresh: true)
+        pollSnapshotAsync(trigger: .popoverOpen)
     }
 
     private func closePopover() {
         removeDismissMonitors()
+        stopManualRefreshSpinnerImmediately()
         if popover.isShown {
             popover.performClose(nil)
         }
@@ -243,6 +247,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
 
     func popoverDidClose(_ notification: Notification) {
         removeDismissMonitors()
+        stopManualRefreshSpinnerImmediately()
     }
 
     private func updatePopoverSize() {
@@ -452,16 +457,60 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
         postLocalJSON(path: "/api/preferences", body: payload, completion: nil)
     }
 
-    private func pollSnapshotAsync(forceRefresh: Bool = false) {
-        guard !isStopped, !isFetchingSnapshot else { return }
-        isFetchingSnapshot = true
-        if forceRefresh {
-            DispatchQueue.main.async { [weak self] in
-                self?.popoverModel.isRefreshing = true
-            }
-        }
+    private func beginManualRefreshSpinner() {
+        guard popover.isShown else { return }
+        manualRefreshStopWorkItem?.cancel()
+        manualRefreshStopWorkItem = nil
+        manualRefreshStartedAt = Date()
+        popoverModel.isRefreshing = true
+    }
 
-        let path = forceRefresh ? "/api/live/snapshot?refresh=1" : "/api/live/snapshot"
+    private func finishManualRefreshSpinnerIfNeeded() {
+        guard popoverModel.isRefreshing else { return }
+        let minVisibleDuration: TimeInterval = 0.25
+        let elapsed = manualRefreshStartedAt.map { Date().timeIntervalSince($0) } ?? minVisibleDuration
+        let remaining = minVisibleDuration - elapsed
+        manualRefreshStopWorkItem?.cancel()
+        if remaining <= 0.01 || !popover.isShown {
+            manualRefreshStopWorkItem = nil
+            manualRefreshStartedAt = nil
+            popoverModel.isRefreshing = false
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.manualRefreshStopWorkItem = nil
+            self.manualRefreshStartedAt = nil
+            self.popoverModel.isRefreshing = false
+        }
+        manualRefreshStopWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    private func stopManualRefreshSpinnerImmediately() {
+        manualRefreshStopWorkItem?.cancel()
+        manualRefreshStopWorkItem = nil
+        manualRefreshStartedAt = nil
+        refreshCoordinator.resetSpinnerForHiddenPopover()
+        popoverModel.isRefreshing = false
+    }
+
+    private func pollSnapshotAsync(trigger: SnapshotRefreshTrigger = .backgroundPoll) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.pollSnapshotAsync(trigger: trigger)
+            }
+            return
+        }
+        guard !isStopped else { return }
+
+        let plan = refreshCoordinator.request(trigger, popoverShown: popover.isShown)
+        if plan.shouldShowSpinner {
+            beginManualRefreshSpinner()
+        }
+        guard plan.shouldStartFetch else { return }
+
+        let path = plan.forceBackendRefresh ? "/api/live/snapshot?refresh=1" : "/api/live/snapshot"
         var req = URLRequest(
             url: endpointURL(path),
             cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
@@ -471,9 +520,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
 
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             defer {
-                DispatchQueue.main.async {
-                    self?.isFetchingSnapshot = false
-                    self?.popoverModel.isRefreshing = false
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    let completion = self.refreshCoordinator.completeFetch(
+                        popoverShown: self.popover.isShown
+                    )
+                    if completion.shouldFinishSpinner {
+                        self.finishManualRefreshSpinnerIfNeeded()
+                    }
+                    if let followUp = completion.followUpTrigger, !self.isStopped {
+                        self.pollSnapshotAsync(trigger: followUp)
+                    }
                 }
             }
             guard let self = self,
@@ -682,7 +739,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, UNUserNotification
                 "undo": false,
             ],
             completion: { [weak self] _ in
-                self?.pollSnapshotAsync(forceRefresh: true)
+                self?.pollSnapshotAsync(trigger: .sessionAction)
             }
         )
     }

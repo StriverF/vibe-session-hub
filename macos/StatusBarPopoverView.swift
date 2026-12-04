@@ -533,6 +533,9 @@ private struct MiniSessionCardView: View {
 
     private var tooltipText: String {
         var lines: [String] = [session.title]
+        if !session.projectName.isEmpty {
+            lines.append("环境 / 项目：\(session.projectName)")
+        }
         if !briefText.isEmpty {
             lines.append(briefText)
         }
@@ -553,7 +556,7 @@ private struct MiniSessionCardView: View {
             : "\(statusLabelShort(for: session.status)) · \(elapsed)"
 
         VStack(alignment: .leading, spacing: 4) {
-            // Top Row: Tool icon + Tool name + Restrained status micro-pill + hover actions
+            // Top Row: Tool icon + Tool name + Project/environment pill + Restrained status micro-pill + hover actions
             HStack(spacing: 6) {
                 ToolGlyphView(toolId: session.tool, isCli: session.runtimeKind == "cli", size: 13.5)
 
@@ -561,6 +564,25 @@ private struct MiniSessionCardView: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+
+                if !session.projectName.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 8.5, weight: .medium))
+                        Text(session.projectName)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .foregroundColor(.secondary.opacity(0.92))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.055))
+                    )
+                    .layoutPriority(-1)
+                }
 
                 Spacer(minLength: 4)
 
@@ -774,6 +796,51 @@ private struct ToolGlyphView: View {
     }
 }
 
+private final class IconSpinDriver: ObservableObject {
+    static let turnDuration: Double = 0.65
+
+    @Published private(set) var rotationDegrees: Double = 0
+    private var wantsSpin = false
+    private var isAnimatingTurn = false
+    private var turnCompletionWorkItem: DispatchWorkItem?
+
+    deinit {
+        turnCompletionWorkItem?.cancel()
+    }
+
+    func setSpinning(_ spinning: Bool) {
+        wantsSpin = spinning
+        if spinning && !isAnimatingTurn {
+            startNextTurn()
+        }
+    }
+
+    func stopImmediately() {
+        wantsSpin = false
+        turnCompletionWorkItem?.cancel()
+        turnCompletionWorkItem = nil
+        isAnimatingTurn = false
+    }
+
+    private func startNextTurn() {
+        turnCompletionWorkItem?.cancel()
+        isAnimatingTurn = true
+        rotationDegrees += 360
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.turnCompletionWorkItem = nil
+            if self.wantsSpin {
+                self.startNextTurn()
+            } else {
+                self.isAnimatingTurn = false
+            }
+        }
+        turnCompletionWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.turnDuration, execute: work)
+    }
+}
+
 private struct PopoverIconButton: View {
     let systemName: String
     let tooltip: String
@@ -781,17 +848,15 @@ private struct PopoverIconButton: View {
     let action: () -> Void
 
     @State private var isHovered = false
+    @StateObject private var spinDriver = IconSpinDriver()
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(isHovered ? .primary : .secondary)
-                .rotationEffect(.degrees(isSpinning ? 360 : 0))
-                .animation(
-                    isSpinning ? .linear(duration: 0.75).repeatForever(autoreverses: false) : nil,
-                    value: isSpinning
-                )
+                .rotationEffect(.degrees(spinDriver.rotationDegrees))
+                .animation(.linear(duration: IconSpinDriver.turnDuration), value: spinDriver.rotationDegrees)
                 .frame(width: 24, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -800,6 +865,17 @@ private struct PopoverIconButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .onAppear {
+            if isSpinning {
+                spinDriver.setSpinning(true)
+            }
+        }
+        .onChange(of: isSpinning) { spinning in
+            spinDriver.setSpinning(spinning)
+        }
+        .onDisappear {
+            spinDriver.stopImmediately()
+        }
         .help(tooltip)
     }
 }
